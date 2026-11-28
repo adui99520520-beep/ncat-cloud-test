@@ -805,8 +805,12 @@ class CheckinIdentityTests(unittest.TestCase):
         account = (checkin.LOGIN_ACCOUNT_PLACEHOLDER_SHA256, (140, 280, 500, 320))
         password = (checkin.LOGIN_PASSWORD_PLACEHOLDER_SHA256, (50, 400, 210, 430))
         button = (checkin.LOGIN_SUBMIT_SHA256, (300, 570, 420, 600))
+        alternate_button = (checkin.LOGIN_SUBMIT_SHA256_ALTERNATE, button[1])
 
-        for cropped_buttons, expected in (([button], button[1]), ([], None), ([button, button], None)):
+        for cropped_buttons, expected in (
+            ([button], button[1]), ([alternate_button], button[1]),
+            ([], None), ([button, button], None), ([button, alternate_button], None),
+        ):
             calls = []
 
             def ocr(_path, psm='11', region=None):
@@ -885,7 +889,7 @@ class CheckinIdentityTests(unittest.TestCase):
             if psm == '6':
                 return [account_placeholder] if path == initial else [expected_user]
             if psm == '7':
-                return [(checkin.LOGIN_SUBMIT_SHA256, button_box)] if path == password_filled and region == checkin.LOGIN_SUBMIT_REGION else []
+                return [(checkin.LOGIN_SUBMIT_SHA256_ALTERNATE, button_box)] if path == password_filled and region == checkin.LOGIN_SUBMIT_REGION else []
             if path == password_filled:
                 return [title, tab]
             return [title, tab, password_placeholder, submit]

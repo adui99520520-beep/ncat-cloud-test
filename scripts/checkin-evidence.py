@@ -55,6 +55,8 @@ LOGIN_ACCOUNT_FIELD_REGION = (110, 250, 650, 350)
 LOGIN_PASSWORD_PLACEHOLDER_SHA256 = '7320d4aeab6434a74880b7f151061c06cff88e2119fd1cf1521d955826b73024'
 LOGIN_PASSWORD_FIELD_REGION = (40, 370, 280, 470)
 LOGIN_SUBMIT_SHA256 = '6527c9361a2f469c5275afcb5d06e53013367cd231995de13dc7218711388382'
+LOGIN_SUBMIT_SHA256_ALTERNATE = '2b7ef5ff39d1aade6447aaab792b0e57bdafb4798bba10ed99071e3867ac2a0e'
+LOGIN_SUBMIT_SHA256_VARIANTS = frozenset((LOGIN_SUBMIT_SHA256, LOGIN_SUBMIT_SHA256_ALTERNATE))
 LOGIN_SUBMIT_REGION = (20, 530, 700, 640)
 LOGIN_ACCOUNT_TAP_POINT = (360, 295)
 LOGIN_PASSWORD_TAP_POINT = (360, 418)
@@ -598,7 +600,8 @@ def private_ocr_lines(image_path, psm='11', region=None):
 
 def lines_in_region(lines, digest, region):
     left, top, right, bottom = region
-    return [box for found, box in lines if found == digest and
+    digests = (digest,) if isinstance(digest, str) else digest
+    return [box for found, box in lines if found in digests and
             left <= box[0] < box[2] <= right and top <= box[1] < box[3] <= bottom]
 
 
@@ -613,10 +616,10 @@ def login_form_ocr_controls(image_path, account_digest=LOGIN_ACCOUNT_PLACEHOLDER
     account_tab = lines_in_region(ocr11, LOGIN_ACCOUNT_TAB_SHA256, LOGIN_ACCOUNT_TAB_REGION)
     account_field = lines_in_region(ocr6, account_digest, LOGIN_ACCOUNT_FIELD_REGION)
     password_field = lines_in_region(ocr11, LOGIN_PASSWORD_PLACEHOLDER_SHA256, LOGIN_PASSWORD_FIELD_REGION)
-    submit = lines_in_region(ocr11, LOGIN_SUBMIT_SHA256, LOGIN_SUBMIT_REGION)
+    submit = lines_in_region(ocr11, LOGIN_SUBMIT_SHA256_VARIANTS, LOGIN_SUBMIT_REGION)
     if not submit:
         button_crop = private_ocr_lines(image_path, psm='7', region=LOGIN_SUBMIT_REGION)
-        submit = lines_in_region(button_crop, LOGIN_SUBMIT_SHA256, LOGIN_SUBMIT_REGION)
+        submit = lines_in_region(button_crop, LOGIN_SUBMIT_SHA256_VARIANTS, LOGIN_SUBMIT_REGION)
     if len(title) != 1 or len(account_tab) != 1 or len(account_field) != 1 or len(submit) != 1:
         return None
     if password_placeholder == 'present' and len(password_field) != 1:
