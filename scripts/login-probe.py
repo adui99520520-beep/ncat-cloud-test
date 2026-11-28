@@ -37,8 +37,16 @@ def send_text(value):
 
 
 def read_ui(timeout=45):
-    adb('shell', 'uiautomator', 'dump', '/sdcard/ui.xml', timeout=timeout)
-    raw = adb('exec-out', 'cat', '/sdcard/ui.xml', capture=True, timeout=timeout)
+    # One deadline covers both commands; do not multiply the caller's timeout.
+    deadline = time.monotonic() + max(0.0, timeout)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise subprocess.TimeoutExpired('read_ui', timeout)
+    adb('shell', 'uiautomator', 'dump', '/sdcard/ui.xml', timeout=remaining)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise subprocess.TimeoutExpired('read_ui', timeout)
+    raw = adb('exec-out', 'cat', '/sdcard/ui.xml', capture=True, timeout=remaining)
     return ET.fromstring(raw)
 
 

@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Controlled check-in with private, encrypted evidence. Never logs credentials."""
+import csv
 import importlib.util
+import hashlib
 import os
 import re
 import struct
@@ -19,6 +21,8 @@ p = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(p)
 
 EXPECTED_USER = os.environ.get('NCAT_USERNAME', '')
+# SHA-256 of the sole authorized account, normalized to lowercase UTF-8.
+EXPECTED_USER_SHA256 = 'f5d1b7f756ff854bb84f45a7692f67688bae24338a1e607c748d9d028fa98d52'
 ALLOWED_SERVERS = ('精品1', '精品2', '精品3', '优化1', '精品5')
 APP_UI_READY_TIMEOUT = 90
 APP_UI_POLL_INTERVAL = 2
@@ -34,6 +38,10 @@ SERVER_PICKER_BLOCKED_LINE_SHA256 = frozenset((
     '78641f96bc729820e7bef828389ad89da51205ed7ee48ab6c33155ab8249a37b',
     'e54154cc0a4e97e99609fad08e18f6b463e7c530d836baef6d67c1ec11ddde59',
 ))
+# OCR fingerprints and bounding regions from the verified 720x1280 app/system UI.
+STARTUP_ROUTE_SHA256 = '55bc1fa66a5ebf812a58144def91f048060ca09ad3bcfbd4e735ac143829a05e'
+IMMERSIVE_TITLE_SHA256 = 'aa71767d04e2f704ff06501779731c070bfdc96efc2b3fe948c4de33c88fd94b'
+IMMERSIVE_BUTTON_SHA256 = '2d01727feba29c4d72b8ac64b9d73d02c77c42b19798de2d105d4e51c6a807bf'
 # Prefer the last known working line, but start with the app's current line and
 # visit every other supported line at most once.
 PREFERRED_SERVERS = ('精品3', '精品1', '精品2', '优化1', '精品5')
@@ -251,7 +259,7 @@ def block_on_other_email(root):
 
 
 def authenticated_account_screen(root):
-    if not account_screen(root):
+    if not account_screen(root) or verification_required(root):
         return False
     identity = account_identity_status(root)
     if identity == 'OTHER_ACCOUNT':
@@ -280,6 +288,8 @@ def account_status(root):
 def classify_account_ui(root):
     if root is None:
         return 'UNKNOWN'
+    if verification_required(root):
+        return 'VERIFICATION_REQUIRED'
     state = p.account_state(root)
     if state == 'AUTHENTICATED':
         identity = account_identity_status(root)
@@ -295,7 +305,24 @@ def classify_account_ui(root):
     return state
 
 
-def wait_for_account_ui(timeout=APP_UI_READY_TIMEOUT):
+def verification_required(root):
+    """Block actual verification challenges, not unselected login-method labels."""
+    challenge_markers = (
+        '请输入验证码', '输入验证码', '验证码错误', '验证码不正确', '验证码已过期',
+        '滑动验证', '人机验证', '安全验证', '验证身份', '图形验证',
+        'captcha', 'verify you are human', 'verification code required',
+    )
+    for node in root.iter():
+        values = ' '.join((node.get('text', ''), node.get('content-desc', ''),
+                           node.get('resource-id', ''))).lower()
+        if any(marker in values for marker in challenge_markers):
+            return True
+        if ('验证码' in values or 'captcha' in values) and node.get('class', '').endswith('EditText'):
+            return True
+    return False
+
+
+def wait_for_account_ui(timeout=APP_UI_READY_TIMEOUT, post_login=False):
     """Wait only a bounded time for an unambiguous account or login UI."""
     deadline = time.monotonic() + max(0.0, timeout)
     last_error_class = ''
@@ -304,13 +331,17 @@ def wait_for_account_ui(timeout=APP_UI_READY_TIMEOUT):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
+        dismiss_immersive_confirmation()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
         call_timeout = max(0.1, min(APP_UI_COMMAND_TIMEOUT, remaining / 2))
         try:
             ui = p.read_ui(timeout=call_timeout)
             state = classify_account_ui(ui)
-            if state != 'UNKNOWN':
+            if state != 'UNKNOWN' and not (post_login and state in ('LOGIN_FORM', 'LOGGED_OUT')):
                 return ui, state
-            if not attempted_my_navigation:
+            if state == 'UNKNOWN' and not attempted_my_navigation:
                 my_tabs = p.exact_text_nodes(ui, '我的')
                 if len(my_tabs) == 1:
                     attempted_my_navigation = True
@@ -329,7 +360,9 @@ def wait_for_account_ui(timeout=APP_UI_READY_TIMEOUT):
 def start_app_and_wait_for_account_ui():
     p.adb('shell', 'am', 'start', '-n', p.PKG + '/com.salmon.film.main.ui.SplashActivity')
     time.sleep(APP_UI_STARTUP_DELAY)
-    dismiss_startup_server_picker()
+    dismiss_immersive_confirmation()
+    select_startup_route()
+    dismiss_immersive_confirmation()
     return wait_for_account_ui()
 
 
@@ -357,25 +390,23 @@ def capture_private_screenshot(label):
     """Save only a screenshot to the private run directory; the workflow encrypts it."""
     image_path = BASE / (label + '.png')
     try:
-        image_path.write_bytes(p.adb('exec-out', 'screencap', '-p', capture=True))
+        image_path.write_bytes(p.adb('exec-out', 'screencap', '-p', capture=True, timeout=8))
     except Exception as exc:
         print('EVIDENCE_SCREENSHOT_ERROR=' + type(exc).__name__, flush=True)
         image_path = None
     return image_path
 
 
-def known_startup_server_picker(image_path):
-    """Recognize only the known startup picker; keep OCR text private and in memory."""
+def private_ocr_lines(image_path):
+    """Return in-memory OCR line hashes and boxes; never print page text."""
     if not image_path or not Path(image_path).is_file():
-        return False
+        return []
     try:
         image = Path(image_path).read_bytes()
         if not image.startswith(b'\x89PNG\r\n\x1a\n') or len(image) < 24:
-            return False
+            return []
         if struct.unpack('>II', image[16:24]) != SERVER_PICKER_SCREEN_SIZE:
-            return False
-        import csv
-        import hashlib
+            return []
         import io
         result = subprocess.run(
             ['tesseract', str(image_path), 'stdout', '-l', 'chi_sim+eng', '--psm', '11', 'tsv'],
@@ -398,28 +429,61 @@ def known_startup_server_picker(image_path):
                 continue
             groups.setdefault(key, []).append((text, left, top, right, bottom))
 
-        title_left, title_top, title_right, title_bottom = SERVER_PICKER_TITLE_REGION
-        title_found = False
+        lines = []
         for items in groups.values():
             line_text = ''.join(item[0] for item in items)
             digest = hashlib.sha256(line_text.encode('utf-8')).hexdigest()
-            if digest in SERVER_PICKER_BLOCKED_LINE_SHA256:
-                return False
-            if digest != SERVER_PICKER_TITLE_SHA256:
-                continue
             left = min(item[1] for item in items)
             top = min(item[2] for item in items)
             right = max(item[3] for item in items)
             bottom = max(item[4] for item in items)
-            if not (
-                left >= title_left and top >= title_top
-                and right <= title_right and bottom <= title_bottom
-            ) or title_found:
-                return False
-            title_found = True
-        return title_found
+            lines.append((digest, (left, top, right, bottom)))
+        return lines
     except (OSError, subprocess.SubprocessError, struct.error, csv.Error):
+        return []
+
+
+def lines_in_region(lines, digest, region):
+    left, top, right, bottom = region
+    return [box for found, box in lines if found == digest and
+            left <= box[0] < box[2] <= right and top <= box[1] < box[3] <= bottom]
+
+
+def known_startup_server_picker(image_path):
+    """Recognize only the known startup picker; keep OCR text private and in memory."""
+    lines = private_ocr_lines(image_path)
+    if any(digest in SERVER_PICKER_BLOCKED_LINE_SHA256 for digest, _ in lines):
         return False
+    return len(lines_in_region(lines, SERVER_PICKER_TITLE_SHA256, SERVER_PICKER_TITLE_REGION)) == 1
+
+
+def select_startup_route():
+    """Enter using the previously successful route, never touching check-in controls."""
+    image_path = capture_private_screenshot('00-startup-screen')
+    if not known_startup_server_picker(image_path):
+        return False
+    lines = private_ocr_lines(image_path)
+    matches = lines_in_region(lines, STARTUP_ROUTE_SHA256, (25, 750, 210, 850))
+    if len(matches) != 1:
+        return False
+    left, top, right, bottom = matches[0]
+    p.adb('shell', 'input', 'tap', str((left + right) // 2), str((top + bottom) // 2))
+    time.sleep(12)
+    return True
+
+
+def dismiss_immersive_confirmation():
+    """Dismiss only the verified Android full-screen introduction, not app prompts."""
+    image_path = capture_private_screenshot('00-system-overlay')
+    lines = private_ocr_lines(image_path)
+    titles = lines_in_region(lines, IMMERSIVE_TITLE_SHA256, (80, 160, 520, 260))
+    buttons = lines_in_region(lines, IMMERSIVE_BUTTON_SHA256, (490, 365, 620, 440))
+    if len(titles) != 1 or len(buttons) != 1:
+        return False
+    left, top, right, bottom = buttons[0]
+    p.adb('shell', 'input', 'tap', str((left + right) // 2), str((top + bottom) // 2))
+    time.sleep(1.5)
+    return True
 
 
 def dismiss_startup_server_picker():
@@ -627,6 +691,8 @@ def persistent_status_after_attempt(server):
 
 
 def find_confirm_target(root):
+    if verification_required(root):
+        return {}
     matches = {}
     for node in root.iter():
         label = node.get('text', '').strip() or node.get('content-desc', '').strip()
@@ -862,6 +928,9 @@ def login_expected_account(ui, state):
             return None, 'UNKNOWN'
         p.node_tap(user_nodes[0])
         ui, state = wait_for_account_ui()
+    if ui is not None and verification_required(ui):
+        print('RESULT=STOP_VERIFICATION_REQUIRED_NO_CHECKIN', flush=True)
+        return None, 'VERIFICATION_REQUIRED'
     if state != 'LOGIN_FORM':
         print('RESULT=STOP_LOGIN_FORM_NOT_VERIFIED', flush=True)
         return None, state
@@ -873,7 +942,7 @@ def login_expected_account(ui, state):
         return None, 'UNKNOWN'
     account_field = account_nodes[0]
     current_account = account_field.get('text', '').strip()
-    if current_account:
+    if current_account not in ('', '请输入帐号(任意字符a-zA-Z下划线组合)'):
         print('RESULT=STOP_USERNAME_FIELD_NOT_EMPTY_BEFORE_INPUT', flush=True)
         return None, 'UNKNOWN'
     p.node_tap(account_field)
@@ -891,7 +960,7 @@ def login_expected_account(ui, state):
     if len(password_nodes) != 1:
         print('RESULT=STOP_PASSWORD_FIELD_NOT_UNIQUE', flush=True)
         return None, 'UNKNOWN'
-    if password_nodes[0].get('text', '').strip():
+    if password_nodes[0].get('text', '').strip() not in ('', '请输入密码'):
         print('RESULT=STOP_PASSWORD_FIELD_NOT_EMPTY', flush=True)
         return None, 'UNKNOWN'
 
@@ -899,6 +968,9 @@ def login_expected_account(ui, state):
     p.send_text(PASSWORD)
     p.adb('shell', 'input', 'keyevent', '4')
     ui = p.read_ui(timeout=APP_UI_COMMAND_TIMEOUT)
+    if verification_required(ui):
+        print('RESULT=STOP_VERIFICATION_REQUIRED_NO_CHECKIN', flush=True)
+        return None, 'VERIFICATION_REQUIRED'
     if classify_account_ui(ui) != 'LOGIN_FORM':
         print('RESULT=STOP_LOGIN_FORM_CHANGED_BEFORE_SUBMIT', flush=True)
         return None, 'UNKNOWN'
@@ -911,7 +983,7 @@ def login_expected_account(ui, state):
         print('RESULT=STOP_LOGIN_CONFIRM_NOT_UNIQUE', flush=True)
         return None, 'UNKNOWN'
     p.node_tap(confirm_nodes[0])
-    ui, state = wait_for_account_ui()
+    ui, state = wait_for_account_ui(post_login=True)
     if state in ('AUTHENTICATED_OTHER_ACCOUNT', 'OTHER_EMAIL_VISIBLE'):
         print('RESULT=STOP_OTHER_ACCOUNT_DETECTED_AFTER_LOGIN', flush=True)
         return None, state
@@ -964,7 +1036,8 @@ def main():
     SUMMARY_MODE = raw_mode
     USERNAME = os.environ.get('NCAT_USERNAME', '')
     PASSWORD = os.environ.get('NCAT_PASSWORD', '')
-    if USERNAME != EXPECTED_USER or not USERNAME.casefold().endswith('@bot.cue.im') or not PASSWORD:
+    username_hash = hashlib.sha256(USERNAME.casefold().encode('utf-8')).hexdigest()
+    if USERNAME != EXPECTED_USER or username_hash != EXPECTED_USER_SHA256 or not PASSWORD:
         SUMMARY_RESULT_CODE = 'STOP_ACCOUNT_CONFIG'
         print('RESULT=STOP_ACCOUNT_MISMATCH_OR_MISSING_SECRET')
         return 1

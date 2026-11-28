@@ -53,6 +53,12 @@ def login_page(account='', extra=''):
 class CheckinIdentityTests(unittest.TestCase):
     def setUp(self):
         checkin.USERNAME = checkin.EXPECTED_USER
+        self.expected_hash = patch.object(checkin, 'EXPECTED_USER_SHA256', hashlib.sha256(checkin.EXPECTED_USER.casefold().encode()).hexdigest())
+        self.expected_hash.start()
+        self.addCleanup(self.expected_hash.stop)
+        self.overlay = patch.object(checkin, 'dismiss_immersive_confirmation', return_value=False)
+        self.overlay.start()
+        self.addCleanup(self.overlay.stop)
         checkin.PASSWORD = 'mock-only-not-a-real-secret'
         checkin.AUTHENTICATED = False
         checkin.EXPECTED_ACCOUNT_VERIFIED_THIS_RUN = False
@@ -83,7 +89,7 @@ class CheckinIdentityTests(unittest.TestCase):
              patch.object(probe, 'adb') as adb, \
              patch.object(probe, 'node_tap') as tap, \
              patch.object(checkin, 'wait_for_account_ui', return_value=(ui, state)) as wait_ui, \
-             patch.object(checkin, 'dismiss_startup_server_picker', return_value=False), \
+             patch.object(checkin, 'select_startup_route', return_value=False), \
              patch.object(checkin, 'open_settings_from_account') as settings, \
              patch.object(checkin, 'evidence') as evidence, \
              patch.object(checkin, 'capture_private_screenshot') as private_screenshot, \
@@ -439,13 +445,14 @@ class CheckinIdentityTests(unittest.TestCase):
 
         with patch.object(probe, 'adb', side_effect=adb), \
              patch.object(checkin.time, 'sleep', side_effect=sleep), \
-             patch.object(checkin, 'dismiss_startup_server_picker', side_effect=lambda: events.append('dismiss')), \
+             patch.object(checkin, 'dismiss_immersive_confirmation', side_effect=lambda: events.append('overlay')), \
+             patch.object(checkin, 'select_startup_route', side_effect=lambda: events.append('select')), \
              patch.object(checkin, 'wait_for_account_ui', side_effect=wait):
             ui, state = checkin.start_app_and_wait_for_account_ui()
 
         self.assertIsNone(ui)
         self.assertEqual(state, 'UNKNOWN')
-        self.assertEqual(events, ['launch', ('sleep', checkin.APP_UI_STARTUP_DELAY), 'dismiss', 'read'])
+        self.assertEqual(events, ['launch', ('sleep', checkin.APP_UI_STARTUP_DELAY), 'overlay', 'select', 'overlay', 'read'])
         self.assertEqual(checkin.APP_UI_STARTUP_DELAY, 30)
 
     def test_ui_readiness_retries_with_bounded_read_timeout(self):
@@ -552,6 +559,95 @@ class CheckinIdentityTests(unittest.TestCase):
         start_app.assert_not_called()
         adb.assert_not_called()
         self.assertIn('result_code=STOP_ACCOUNT_CONFIG', summary.read_text(encoding='utf-8'))
+
+    def test_other_bot_account_is_rejected_before_starting_app(self):
+        env = {'NCAT_USERNAME': 'other@bot.cue.im', 'NCAT_PASSWORD': 'dummy', 'CHECKIN_MODE': 'verify'}
+        with patch.dict(os.environ, env, clear=True), \
+             patch.object(checkin, 'EXPECTED_USER', 'other@bot.cue.im'), \
+             patch.object(checkin, 'start_app_and_wait_for_account_ui') as start, \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(checkin.run(), 1)
+        start.assert_not_called()
+
+    def test_exact_login_placeholders_are_allowed_but_other_prefill_is_not(self):
+        form = ET.fromstring('<hierarchy>' + xml_node('txt_account', '请输入帐号(任意字符a-zA-Z下划线组合)')
+                            + xml_node('txt_pwd', '请输入密码') + xml_node('btn_confirm', '登录') + '</hierarchy>')
+        readback = ET.fromstring('<hierarchy>' + xml_node('txt_account', checkin.EXPECTED_USER)
+                                + xml_node('txt_pwd', '请输入密码') + xml_node('btn_confirm', '登录') + '</hierarchy>')
+        signed_in = account_page('nickname')
+        with patch.object(probe, 'node_tap'), patch.object(probe, 'send_text') as send, \
+             patch.object(probe, 'adb'), patch.object(probe, 'read_ui', side_effect=[readback, readback]), \
+             patch.object(checkin, 'wait_for_account_ui', return_value=(signed_in, 'AUTHENTICATED_IDENTITY_UNVERIFIED')):
+            ui, state = checkin.login_expected_account(form, 'LOGIN_FORM')
+        self.assertIs(ui, signed_in)
+        self.assertEqual(state, 'AUTHENTICATED_EXPECTED')
+        self.assertEqual(send.call_count, 2)
+
+    def test_optional_code_login_label_is_not_a_challenge_but_real_challenge_is(self):
+        optional = login_page(extra=xml_node('method', '手机验证码登录'))
+        required = login_page(extra=xml_node('challenge', '请输入验证码'))
+        self.assertFalse(checkin.verification_required(optional))
+        self.assertEqual(checkin.classify_account_ui(optional), 'LOGIN_FORM')
+        self.assertTrue(checkin.verification_required(required))
+        self.assertEqual(checkin.classify_account_ui(required), 'VERIFICATION_REQUIRED')
+        with patch.object(probe, 'node_tap') as tap, patch.object(probe, 'send_text') as send, \
+             contextlib.redirect_stdout(io.StringIO()):
+            ui, state = checkin.login_expected_account(required, 'LOGIN_FORM')
+        self.assertIsNone(ui)
+        self.assertEqual(state, 'VERIFICATION_REQUIRED')
+        tap.assert_not_called()
+        send.assert_not_called()
+
+    def test_post_login_waits_through_login_form_until_account_page(self):
+        account = account_page(checkin.EXPECTED_USER)
+        with patch.object(probe, 'read_ui', side_effect=[login_page(), account]), patch.object(checkin.time, 'sleep'):
+            ui, state = checkin.wait_for_account_ui(timeout=10, post_login=True)
+        self.assertIs(ui, account)
+        self.assertEqual(state, 'AUTHENTICATED_EXPECTED')
+
+    def test_ui_dump_and_retrieval_share_one_deadline(self):
+        seen = []
+        def fake_adb(*args, **kwargs):
+            seen.append(kwargs['timeout'])
+            return b'<hierarchy/>' if kwargs.get('capture') else b''
+        with patch.object(probe, 'adb', side_effect=fake_adb), \
+             patch.object(probe.time, 'monotonic', side_effect=[100.0, 100.0, 104.0]):
+            probe.read_ui(timeout=10)
+        self.assertEqual(seen, [10.0, 6.0])
+
+    def test_picker_selects_only_uniquely_recognized_startup_route(self):
+        image = Path(_EVIDENCE_TMP.name) / 'startup-test.png'
+        image.write_bytes(b'placeholder')
+        route = (checkin.STARTUP_ROUTE_SHA256, (59, 790, 130, 826))
+        with patch.object(checkin, 'capture_private_screenshot', return_value=image), \
+             patch.object(checkin, 'known_startup_server_picker', return_value=True), \
+             patch.object(checkin, 'private_ocr_lines', return_value=[route]), \
+             patch.object(probe, 'adb') as adb, patch.object(checkin.time, 'sleep'):
+            self.assertTrue(checkin.select_startup_route())
+        adb.assert_called_once_with('shell', 'input', 'tap', '94', '808')
+        with patch.object(checkin, 'capture_private_screenshot', return_value=image), \
+             patch.object(checkin, 'known_startup_server_picker', return_value=True), \
+             patch.object(checkin, 'private_ocr_lines', return_value=[route, route]), \
+             patch.object(probe, 'adb') as adb:
+            self.assertFalse(checkin.select_startup_route())
+        adb.assert_not_called()
+
+    def test_system_overlay_requires_both_fingerprints_in_expected_regions(self):
+        lines = [(checkin.IMMERSIVE_TITLE_SHA256, (97, 198, 497, 245)),
+                 (checkin.IMMERSIVE_BUTTON_SHA256, (511, 392, 596, 413))]
+        # Replace the setUp mock locally so the real function is exercised.
+        self.overlay.stop()
+        with patch.object(checkin, 'capture_private_screenshot'), \
+             patch.object(checkin, 'private_ocr_lines', return_value=lines), \
+             patch.object(probe, 'adb') as adb, patch.object(checkin.time, 'sleep'):
+            self.assertTrue(checkin.dismiss_immersive_confirmation())
+        adb.assert_called_once_with('shell', 'input', 'tap', '553', '402')
+        with patch.object(checkin, 'capture_private_screenshot'), \
+             patch.object(checkin, 'private_ocr_lines', return_value=lines[:1]), \
+             patch.object(probe, 'adb') as adb:
+            self.assertFalse(checkin.dismiss_immersive_confirmation())
+        adb.assert_not_called()
+        self.overlay.start()
 
 
 if __name__ == '__main__':

@@ -52,7 +52,7 @@ jobs:
           python3 scripts/checkin-evidence.py > checkin-evidence/run.log 2>&1
           result=$?
           final=$(grep '^RESULT=' checkin-evidence/run.log | tail -n 1 | cut -d= -f2-)
-          if [[ ! "$final" =~ ^(ALREADY_CHECKED_IN|SIGNIN_SUCCESS_PERSISTENT|STOP_[A-Za-z0-9_-]+)$ ]]; then
+          if [[ ! "$final" =~ ^(ALREADY_CHECKED_IN|VERIFY_STATUS_AVAILABLE|SIGNIN_SUCCESS_PERSISTENT|STOP_[A-Za-z0-9_-]+)$ ]]; then
             final=STOP_NO_SAFE_RESULT
           fi
           echo "CHECKIN_RESULT=$final"
