@@ -839,7 +839,9 @@ class CheckinIdentityTests(unittest.TestCase):
         self.assertEqual([call.args[0] for call in send_text.call_args_list], [checkin.EXPECTED_USER, checkin.PASSWORD])
         self.assertEqual(adb.call_args_list, [
             unittest.mock.call('shell', 'input', 'tap', '360', '295'),
+            unittest.mock.call('shell', 'input', 'keyevent', '4'),
             unittest.mock.call('shell', 'input', 'tap', '360', '418'),
+            unittest.mock.call('shell', 'input', 'keyevent', '4'),
             unittest.mock.call('shell', 'input', 'tap', '360', '585'),
         ])
 
@@ -872,7 +874,10 @@ class CheckinIdentityTests(unittest.TestCase):
         self.assertEqual(state, 'UNKNOWN')
         self.assertEqual(send_text.call_count, 1)
         self.assertEqual(send_text.call_args.args[0], checkin.EXPECTED_USER)
-        adb.assert_called_once_with('shell', 'input', 'tap', '360', '295')
+        self.assertEqual(adb.call_args_list, [
+            unittest.mock.call('shell', 'input', 'tap', '360', '295'),
+            unittest.mock.call('shell', 'input', 'keyevent', '4'),
+        ])
         wait.assert_not_called()
         self.assertFalse(checkin.LOGIN_USERNAME_VERIFIED_THIS_RUN)
         self.assertFalse(checkin.EXPECTED_ACCOUNT_VERIFIED_THIS_RUN)
@@ -907,8 +912,8 @@ class CheckinIdentityTests(unittest.TestCase):
             return [title, tab, submit] if path == password_filled else [title, tab, password_placeholder, submit]
 
         for challenge_at, expected_adb_calls, expected_text_calls in (
-            (2, 1, 1),  # after the username readback
-            (3, 2, 2),  # immediately before submission
+            (2, 2, 1),  # after the username readback
+            (3, 4, 2),  # immediately before submission
         ):
             checkin.OCR_LOGIN_FORM_PATH = initial
             with self.subTest(challenge_at=challenge_at), \
