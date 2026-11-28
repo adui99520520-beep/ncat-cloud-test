@@ -1180,6 +1180,7 @@ def login_expected_account_ocr(image_path):
     p.send_text(USERNAME)
     # Hide the IME so it cannot obscure or alter the known full-form OCR layout.
     p.adb('shell', 'input', 'keyevent', '4')
+    time.sleep(1)
     username_path = capture_private_screenshot('01-ocr-username-filled')
     if verification_required_ocr(username_path):
         print('RESULT=STOP_VERIFICATION_REQUIRED_NO_CHECKIN', flush=True)
@@ -1195,6 +1196,7 @@ def login_expected_account_ocr(image_path):
     p.adb('shell', 'input', 'tap', str(password_x), str(password_y))
     p.send_text(PASSWORD)
     p.adb('shell', 'input', 'keyevent', '4')
+    time.sleep(1)
     password_path = capture_private_screenshot('02-ocr-password-filled')
     if verification_required_ocr(password_path):
         print('RESULT=STOP_VERIFICATION_REQUIRED_NO_CHECKIN', flush=True)

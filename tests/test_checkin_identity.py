@@ -829,6 +829,7 @@ class CheckinIdentityTests(unittest.TestCase):
              patch.object(checkin, 'verification_required_ocr', return_value=False), \
              patch.object(checkin, 'capture_private_screenshot', side_effect=[username_filled, password_filled]), \
              patch.object(checkin, 'wait_for_account_ui', return_value=(expected_page, 'AUTHENTICATED_EXPECTED')), \
+             patch.object(checkin.time, 'sleep') as sleep, \
              patch.object(probe, 'adb') as adb, patch.object(probe, 'send_text') as send_text:
             ui, state = checkin.login_expected_account(None, 'LOGIN_FORM_OCR')
 
@@ -837,6 +838,7 @@ class CheckinIdentityTests(unittest.TestCase):
         self.assertTrue(checkin.LOGIN_USERNAME_VERIFIED_THIS_RUN)
         self.assertTrue(checkin.EXPECTED_ACCOUNT_VERIFIED_THIS_RUN)
         self.assertEqual([call.args[0] for call in send_text.call_args_list], [checkin.EXPECTED_USER, checkin.PASSWORD])
+        self.assertEqual(sleep.call_args_list, [unittest.mock.call(1), unittest.mock.call(1)])
         self.assertEqual(adb.call_args_list, [
             unittest.mock.call('shell', 'input', 'tap', '360', '295'),
             unittest.mock.call('shell', 'input', 'keyevent', '4'),
@@ -866,6 +868,7 @@ class CheckinIdentityTests(unittest.TestCase):
              patch.object(checkin, 'verification_required_ocr', return_value=False), \
              patch.object(checkin, 'capture_private_screenshot', return_value=username_filled), \
              patch.object(checkin, 'wait_for_account_ui') as wait, \
+             patch.object(checkin.time, 'sleep'), \
              patch.object(probe, 'adb') as adb, patch.object(probe, 'send_text') as send_text, \
              contextlib.redirect_stdout(io.StringIO()):
             ui, state = checkin.login_expected_account(None, 'LOGIN_FORM_OCR')
@@ -923,6 +926,7 @@ class CheckinIdentityTests(unittest.TestCase):
                  )), \
                  patch.object(checkin, 'capture_private_screenshot', side_effect=[username_filled, password_filled]), \
                  patch.object(checkin, 'wait_for_account_ui') as wait, \
+                 patch.object(checkin.time, 'sleep'), \
                  patch.object(probe, 'adb') as adb, patch.object(probe, 'send_text') as send_text, \
                  contextlib.redirect_stdout(io.StringIO()):
                 ui, state = checkin.login_expected_account(None, 'LOGIN_FORM_OCR')
