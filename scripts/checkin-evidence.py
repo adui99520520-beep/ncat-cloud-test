@@ -371,6 +371,15 @@ def tap_guest_login_from_screenshot(image_path):
     return True
 
 
+def tap_guest_login_and_capture(image_path):
+    """Tap a uniquely identified guest entry, then keep a private post-tap screenshot."""
+    if not tap_guest_login_from_screenshot(image_path):
+        return False
+    time.sleep(1)
+    capture_private_screenshot('01-after-guest-login')
+    return True
+
+
 def wait_for_account_ui(timeout=APP_UI_READY_TIMEOUT, post_login=False):
     """Wait only a bounded time for an unambiguous account or login UI."""
     deadline = time.monotonic() + max(0.0, timeout)
@@ -393,29 +402,25 @@ def wait_for_account_ui(timeout=APP_UI_READY_TIMEOUT, post_login=False):
                 return ui, state
             if state == 'UNKNOWN' and not guest_login_tapped:
                 image_path = capture_private_screenshot('00-login-navigation')
-                guest_login_tapped = tap_guest_login_from_screenshot(image_path)
-                if guest_login_tapped:
-                    time.sleep(1)
-                    capture_private_screenshot('01-after-guest-login')
+                guest_login_tapped = tap_guest_login_and_capture(image_path)
             if state == 'UNKNOWN' and not guest_login_tapped and not my_navigation_tapped:
                 my_navigation_tapped = tap_my_tab_from_verified_ui(ui)
                 if my_navigation_tapped:
                     time.sleep(1)
-                    capture_private_screenshot('00-after-my-tab')
+                    image_path = capture_private_screenshot('00-after-my-tab')
+                    guest_login_tapped = tap_guest_login_and_capture(image_path)
         except Exception as exc:
             last_error_class = type(exc).__name__
             try:
                 image_path = capture_private_screenshot('00-login-navigation')
                 if not guest_login_tapped:
-                    guest_login_tapped = tap_guest_login_from_screenshot(image_path)
-                    if guest_login_tapped:
-                        time.sleep(1)
-                        capture_private_screenshot('01-after-guest-login')
+                    guest_login_tapped = tap_guest_login_and_capture(image_path)
                 if not guest_login_tapped and not my_navigation_tapped:
                     my_navigation_tapped = tap_my_tab_from_screenshot(image_path)
                     if my_navigation_tapped:
                         time.sleep(1)
-                        capture_private_screenshot('00-after-my-tab')
+                        image_path = capture_private_screenshot('00-after-my-tab')
+                        guest_login_tapped = tap_guest_login_and_capture(image_path)
             except Exception as navigation_exc:
                 last_error_class = type(navigation_exc).__name__
         remaining = deadline - time.monotonic()

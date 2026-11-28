@@ -523,7 +523,7 @@ class CheckinIdentityTests(unittest.TestCase):
         self.assertIs(ui, account)
         self.assertEqual(state, 'AUTHENTICATED_EXPECTED')
         self.assertEqual(capture.call_count, 3)
-        self.assertEqual(ocr.call_count, 3)
+        self.assertEqual(ocr.call_count, 4)
         adb.assert_called_once_with('shell', 'input', 'tap', '650', '1156')
 
     def test_guest_login_requires_unique_guest_and_personal_tab_fingerprints(self):
@@ -543,6 +543,53 @@ class CheckinIdentityTests(unittest.TestCase):
                  patch.object(probe, 'adb') as adb:
                 self.assertFalse(checkin.tap_guest_login_from_screenshot(image_path))
                 adb.assert_not_called()
+
+    def test_guest_login_uses_immediate_post_my_snapshot_before_waiting_for_dump(self):
+        unknown = ET.fromstring('<hierarchy><node class="android.webkit.WebView"/></hierarchy>')
+        login = login_page()
+        home_path = Path(_EVIDENCE_TMP.name) / 'private-home-immediate.png'
+        guest_path = Path(_EVIDENCE_TMP.name) / 'private-guest-immediate.png'
+        after_login_path = Path(_EVIDENCE_TMP.name) / 'private-after-login-immediate.png'
+        my_tab = (checkin.MY_TAB_SHA256, (626, 1137, 674, 1176))
+        guest = (checkin.GUEST_ACCOUNT_LABEL_SHA256, (239, 292, 375, 343))
+        captured = []
+
+        def capture(label):
+            captured.append(label)
+            if label in ('00-login-navigation', '00-home-navigation'):
+                return home_path
+            if label == '00-after-my-tab':
+                return guest_path
+            if label == '01-after-guest-login':
+                return after_login_path
+            return None
+
+        def ocr_for_screen(path, psm='11'):
+            if path == home_path:
+                return [my_tab] if psm == '11' else []
+            if path == guest_path:
+                return [guest] if psm == '6' else [my_tab]
+            return []
+
+        with patch.object(probe, 'read_ui', side_effect=[unknown, login]), \
+             patch.object(checkin, 'capture_private_screenshot', side_effect=capture), \
+             patch.object(checkin, 'private_ocr_lines', side_effect=ocr_for_screen), \
+             patch.object(probe, 'adb') as adb, \
+             patch.object(probe, 'node_tap') as node_tap, \
+             patch.object(checkin.time, 'sleep'):
+            ui, state = checkin.wait_for_account_ui(timeout=30)
+
+        self.assertIs(ui, login)
+        self.assertEqual(state, 'LOGIN_FORM')
+        self.assertEqual(captured, [
+            '00-login-navigation', '00-home-navigation', '00-after-my-tab',
+            '01-after-guest-login',
+        ])
+        self.assertEqual(adb.call_args_list, [
+            unittest.mock.call('shell', 'input', 'tap', '650', '1156'),
+            unittest.mock.call('shell', 'input', 'tap', '307', '317'),
+        ])
+        node_tap.assert_not_called()
 
     def test_ui_dump_timeouts_can_reach_login_form_without_checkin_controls(self):
         login = login_page()
