@@ -3,6 +3,7 @@ import contextlib
 import importlib.util
 import io
 import os
+import sys
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
@@ -11,7 +12,7 @@ from unittest.mock import patch
 from xml.sax.saxutils import escape
 import hashlib
 import struct
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -516,7 +517,7 @@ class CheckinIdentityTests(unittest.TestCase):
         box = (626, 1137, 674, 1176)
         with patch.object(probe, 'read_ui', side_effect=[TimeoutError('read_ui'), TimeoutError('read_ui'), account]), \
              patch.object(checkin, 'capture_private_screenshot', return_value=image_path) as capture, \
-             patch.object(checkin, 'private_ocr_lines', side_effect=lambda _p, psm='11':
+             patch.object(checkin, 'private_ocr_lines', side_effect=lambda _p, psm='11', region=None:
                           [(checkin.MY_TAB_SHA256, box)] if psm == '11' else []) as ocr, \
              patch.object(probe, 'adb') as adb, patch.object(checkin.time, 'sleep'):
             ui, state = checkin.wait_for_account_ui(timeout=30)
@@ -524,7 +525,8 @@ class CheckinIdentityTests(unittest.TestCase):
         self.assertIs(ui, account)
         self.assertEqual(state, 'AUTHENTICATED_EXPECTED')
         self.assertEqual(capture.call_count, 3)
-        self.assertEqual(ocr.call_count, 8)
+        self.assertEqual(ocr.call_count, 10)
+        self.assertEqual(sum(call.kwargs.get('region') == checkin.LOGIN_SUBMIT_REGION for call in ocr.call_args_list), 2)
         adb.assert_called_once_with('shell', 'input', 'tap', '650', '1156')
 
     def test_guest_login_requires_unique_guest_and_personal_tab_fingerprints(self):
@@ -565,7 +567,7 @@ class CheckinIdentityTests(unittest.TestCase):
                 return after_login_path
             return None
 
-        def ocr_for_screen(path, psm='11'):
+        def ocr_for_screen(path, psm='11', region=None):
             if path == home_path:
                 return [my_tab] if psm == '11' else []
             if path == guest_path:
@@ -600,7 +602,7 @@ class CheckinIdentityTests(unittest.TestCase):
         my_box = (626, 1137, 674, 1176)
         guest_box = (239, 292, 375, 343)
 
-        def ocr_for_screen(_path, psm='11'):
+        def ocr_for_screen(_path, psm='11', region=None):
             if _path == home_path:
                 return [(checkin.MY_TAB_SHA256, my_box)] if psm == '11' else []
             if psm == '6':
@@ -760,6 +762,66 @@ class CheckinIdentityTests(unittest.TestCase):
         tap.assert_not_called()
         send.assert_not_called()
 
+    def test_private_ocr_crop_uses_psm7_and_maps_tsv_bounds_to_screen(self):
+        image_path = Path(_EVIDENCE_TMP.name) / 'synthetic-crop.png'
+        image = bytearray(24)
+        image[:8] = b'\x89PNG\r\n\x1a\n'
+        image[16:24] = struct.pack('>II', *checkin.SERVER_PICKER_SCREEN_SIZE)
+        image_path.write_bytes(image)
+        region = checkin.LOGIN_SUBMIT_REGION
+        cropped = SimpleNamespace(save=lambda buffer, format: buffer.write(b'cropped-png'))
+
+        class FakeScreen:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def crop(self, requested_region):
+                self.requested_region = requested_region
+                return cropped
+
+        screen = FakeScreen()
+        fake_pil = ModuleType('PIL')
+        fake_pil.Image = SimpleNamespace(open=lambda source: screen)
+        columns = 'level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext'
+        output = (columns + '\n5\t1\t1\t1\t1\t1\t20\t10\t80\t25\t99\tlogin\n').encode()
+        with patch.dict(sys.modules, {'PIL': fake_pil}), \
+             patch.object(checkin.subprocess, 'run', return_value=SimpleNamespace(stdout=output)) as tesseract:
+            lines = checkin.private_ocr_lines(image_path, psm='7', region=region)
+
+        self.assertEqual(screen.requested_region, region)
+        self.assertEqual(lines, [(hashlib.sha256(b'login').hexdigest(), (region[0] + 20, region[1] + 10, region[0] + 100, region[1] + 35))])
+        args = tesseract.call_args
+        self.assertEqual(args.args[0], ['tesseract', 'stdin', 'stdout', '-l', 'chi_sim+eng', '--psm', '7', 'tsv'])
+        self.assertEqual(args.kwargs['input'], b'cropped-png')
+        self.assertEqual(args.kwargs['timeout'], 10)
+
+    def test_login_form_crop_fallback_rejects_missing_or_duplicate_button(self):
+        image_path = Path(_EVIDENCE_TMP.name) / 'synthetic-login-crop.png'
+        title = (checkin.LOGIN_TITLE_SHA256, (330, 80, 390, 105))
+        tab = (checkin.LOGIN_ACCOUNT_TAB_SHA256, (50, 160, 210, 190))
+        account = (checkin.LOGIN_ACCOUNT_PLACEHOLDER_SHA256, (140, 280, 500, 320))
+        password = (checkin.LOGIN_PASSWORD_PLACEHOLDER_SHA256, (50, 400, 210, 430))
+        button = (checkin.LOGIN_SUBMIT_SHA256, (300, 570, 420, 600))
+
+        for cropped_buttons, expected in (([button], button[1]), ([], None), ([button, button], None)):
+            calls = []
+
+            def ocr(_path, psm='11', region=None):
+                calls.append((psm, region))
+                if psm == '6':
+                    return [account]
+                if psm == '7':
+                    return cropped_buttons
+                return [title, tab, password]
+
+            with self.subTest(button_count=len(cropped_buttons)), \
+                 patch.object(checkin, 'private_ocr_lines', side_effect=ocr):
+                self.assertEqual(checkin.login_form_ocr_controls(image_path), expected)
+            self.assertIn(('7', checkin.LOGIN_SUBMIT_REGION), calls)
+
     def test_login_form_ocr_requires_unique_known_fingerprints_and_account_match(self):
         image_path = Path(_EVIDENCE_TMP.name) / 'synthetic-login.png'
         title = (checkin.LOGIN_TITLE_SHA256, (330, 80, 390, 105))
@@ -817,15 +879,19 @@ class CheckinIdentityTests(unittest.TestCase):
         password_placeholder = (checkin.LOGIN_PASSWORD_PLACEHOLDER_SHA256, (50, 400, 210, 430))
         submit = (checkin.LOGIN_SUBMIT_SHA256, (250, 560, 470, 610))
 
-        def ocr(path, psm='11'):
+        button_box = (300, 570, 420, 600)
+
+        def ocr(path, psm='11', region=None):
             if psm == '6':
                 return [account_placeholder] if path == initial else [expected_user]
+            if psm == '7':
+                return [(checkin.LOGIN_SUBMIT_SHA256, button_box)] if path == password_filled and region == checkin.LOGIN_SUBMIT_REGION else []
             if path == password_filled:
-                return [title, tab, submit]
+                return [title, tab]
             return [title, tab, password_placeholder, submit]
 
         expected_page = account_page(checkin.EXPECTED_USER)
-        with patch.object(checkin, 'private_ocr_lines', side_effect=ocr), \
+        with patch.object(checkin, 'private_ocr_lines', side_effect=ocr) as ocr_mock, \
              patch.object(checkin, 'verification_required_ocr', return_value=False), \
              patch.object(checkin, 'capture_private_screenshot', side_effect=[username_filled, password_filled]), \
              patch.object(checkin, 'wait_for_account_ui', return_value=(expected_page, 'AUTHENTICATED_EXPECTED')), \
@@ -846,6 +912,10 @@ class CheckinIdentityTests(unittest.TestCase):
             unittest.mock.call('shell', 'input', 'keyevent', '4'),
             unittest.mock.call('shell', 'input', 'tap', '360', '585'),
         ])
+        self.assertIn(
+            unittest.mock.call(password_filled, psm='7', region=checkin.LOGIN_SUBMIT_REGION),
+            ocr_mock.call_args_list,
+        )
 
     def test_ocr_login_wrong_username_readback_never_fills_password_or_submits(self):
         initial = Path(_EVIDENCE_TMP.name) / 'synthetic-login-initial-wrong.png'

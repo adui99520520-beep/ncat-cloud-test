@@ -530,9 +530,11 @@ def capture_private_screenshot(label):
     return image_path
 
 
-def private_ocr_lines(image_path, psm='11'):
+def private_ocr_lines(image_path, psm='11', region=None):
     """Return in-memory OCR line hashes and boxes; never print page text."""
-    if not image_path or not Path(image_path).is_file() or psm not in ('6', '11'):
+    if not image_path or not Path(image_path).is_file():
+        return []
+    if (region is None and psm not in ('6', '11')) or (region is not None and psm != '7'):
         return []
     try:
         image = Path(image_path).read_bytes()
@@ -541,8 +543,25 @@ def private_ocr_lines(image_path, psm='11'):
         if struct.unpack('>II', image[16:24]) != SERVER_PICKER_SCREEN_SIZE:
             return []
         import io
+        x_offset = y_offset = 0
+        ocr_input = None
+        source = str(image_path)
+        if region is not None:
+            left, top, right, bottom = region
+            screen_width, screen_height = SERVER_PICKER_SCREEN_SIZE
+            if not (0 <= left < right <= screen_width and 0 <= top < bottom <= screen_height):
+                return []
+            from PIL import Image
+            with Image.open(io.BytesIO(image)) as screen:
+                cropped = screen.crop(region)
+                buffer = io.BytesIO()
+                cropped.save(buffer, format='PNG')
+                ocr_input = buffer.getvalue()
+            source = 'stdin'
+            x_offset, y_offset = left, top
         result = subprocess.run(
-            ['tesseract', str(image_path), 'stdout', '-l', 'chi_sim+eng', '--psm', psm, 'tsv'],
+            ['tesseract', source, 'stdout', '-l', 'chi_sim+eng', '--psm', psm, 'tsv'],
+            input=ocr_input,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             timeout=10,
@@ -570,9 +589,10 @@ def private_ocr_lines(image_path, psm='11'):
             top = min(item[2] for item in items)
             right = max(item[3] for item in items)
             bottom = max(item[4] for item in items)
-            lines.append((digest, (left, top, right, bottom)))
+            lines.append((digest, (left + x_offset, top + y_offset,
+                                   right + x_offset, bottom + y_offset)))
         return lines
-    except (OSError, subprocess.SubprocessError, struct.error, csv.Error):
+    except (ImportError, OSError, subprocess.SubprocessError, struct.error, csv.Error):
         return []
 
 
@@ -594,6 +614,9 @@ def login_form_ocr_controls(image_path, account_digest=LOGIN_ACCOUNT_PLACEHOLDER
     account_field = lines_in_region(ocr6, account_digest, LOGIN_ACCOUNT_FIELD_REGION)
     password_field = lines_in_region(ocr11, LOGIN_PASSWORD_PLACEHOLDER_SHA256, LOGIN_PASSWORD_FIELD_REGION)
     submit = lines_in_region(ocr11, LOGIN_SUBMIT_SHA256, LOGIN_SUBMIT_REGION)
+    if not submit:
+        button_crop = private_ocr_lines(image_path, psm='7', region=LOGIN_SUBMIT_REGION)
+        submit = lines_in_region(button_crop, LOGIN_SUBMIT_SHA256, LOGIN_SUBMIT_REGION)
     if len(title) != 1 or len(account_tab) != 1 or len(account_field) != 1 or len(submit) != 1:
         return None
     if password_placeholder == 'present' and len(password_field) != 1:
