@@ -63,6 +63,7 @@ class CheckinIdentityTests(unittest.TestCase):
         checkin.AUTHENTICATED = False
         checkin.EXPECTED_ACCOUNT_VERIFIED_THIS_RUN = False
         checkin.LOGIN_USERNAME_VERIFIED_THIS_RUN = False
+        checkin.OCR_LOGIN_FORM_PATH = None
         checkin.INITIAL_STATUS_AVAILABLE = False
         checkin.ATTEMPTED_SERVERS.clear()
         checkin.IDENTITY_BLOCKED = False
@@ -523,7 +524,7 @@ class CheckinIdentityTests(unittest.TestCase):
         self.assertIs(ui, account)
         self.assertEqual(state, 'AUTHENTICATED_EXPECTED')
         self.assertEqual(capture.call_count, 3)
-        self.assertEqual(ocr.call_count, 4)
+        self.assertEqual(ocr.call_count, 8)
         adb.assert_called_once_with('shell', 'input', 'tap', '650', '1156')
 
     def test_guest_login_requires_unique_guest_and_personal_tab_fingerprints(self):
@@ -758,6 +759,223 @@ class CheckinIdentityTests(unittest.TestCase):
         self.assertEqual(state, 'VERIFICATION_REQUIRED')
         tap.assert_not_called()
         send.assert_not_called()
+
+    def test_login_form_ocr_requires_unique_known_fingerprints_and_account_match(self):
+        image_path = Path(_EVIDENCE_TMP.name) / 'synthetic-login.png'
+        title = (checkin.LOGIN_TITLE_SHA256, (330, 80, 390, 105))
+        tab = (checkin.LOGIN_ACCOUNT_TAB_SHA256, (50, 160, 210, 190))
+        account_placeholder = (checkin.LOGIN_ACCOUNT_PLACEHOLDER_SHA256, (140, 280, 500, 320))
+        password_placeholder = (checkin.LOGIN_PASSWORD_PLACEHOLDER_SHA256, (50, 400, 210, 430))
+        submit = (checkin.LOGIN_SUBMIT_SHA256, (250, 560, 470, 610))
+        ocr11 = [title, tab, password_placeholder, submit]
+        expected_digest = hashlib.sha256(checkin.EXPECTED_USER.casefold().encode()).hexdigest()
+
+        def ocr(_path, psm='11'):
+            return [account_placeholder] if psm == '6' else list(ocr11)
+
+        with patch.object(checkin, 'private_ocr_lines', side_effect=ocr):
+            self.assertEqual(checkin.login_form_ocr_controls(image_path), submit[1])
+            self.assertIsNone(checkin.login_form_ocr_controls(image_path, account_digest=expected_digest))
+            self.assertIsNone(checkin.login_form_ocr_controls(image_path, password_placeholder='absent'))
+            self.assertEqual(
+                checkin.login_form_ocr_controls(image_path, password_placeholder='unknown'), None
+            )
+
+        with patch.object(checkin, 'private_ocr_lines', side_effect=lambda _p, psm='11':
+                          [account_placeholder, account_placeholder] if psm == '6' else list(ocr11)):
+            self.assertIsNone(checkin.login_form_ocr_controls(image_path))
+
+        for duplicate_index in range(4):
+            duplicated = list(ocr11)
+            duplicated.insert(duplicate_index, duplicated[duplicate_index])
+            with self.subTest(duplicate_index=duplicate_index), \
+                 patch.object(checkin, 'private_ocr_lines', side_effect=lambda _p, psm='11':
+                              [account_placeholder] if psm == '6' else duplicated):
+                self.assertIsNone(checkin.login_form_ocr_controls(image_path))
+
+        username_line = (expected_digest, (140, 280, 500, 320))
+        password_filled_ocr = [title, tab, submit]
+        with patch.object(checkin, 'private_ocr_lines', side_effect=lambda _p, psm='11':
+                          [username_line] if psm == '6' else password_filled_ocr):
+            self.assertEqual(
+                checkin.login_form_ocr_controls(
+                    image_path, account_digest=expected_digest, password_placeholder='absent'
+                ),
+                submit[1],
+            )
+
+    def test_ocr_login_submits_only_after_expected_username_and_form_are_reverified(self):
+        initial = Path(_EVIDENCE_TMP.name) / 'synthetic-login-initial.png'
+        username_filled = Path(_EVIDENCE_TMP.name) / 'synthetic-login-user.png'
+        password_filled = Path(_EVIDENCE_TMP.name) / 'synthetic-login-password.png'
+        checkin.OCR_LOGIN_FORM_PATH = initial
+        title = (checkin.LOGIN_TITLE_SHA256, (330, 80, 390, 105))
+        tab = (checkin.LOGIN_ACCOUNT_TAB_SHA256, (50, 160, 210, 190))
+        account_placeholder = (checkin.LOGIN_ACCOUNT_PLACEHOLDER_SHA256, (140, 280, 500, 320))
+        expected_digest = hashlib.sha256(checkin.EXPECTED_USER.casefold().encode()).hexdigest()
+        expected_user = (expected_digest, (140, 280, 500, 320))
+        password_placeholder = (checkin.LOGIN_PASSWORD_PLACEHOLDER_SHA256, (50, 400, 210, 430))
+        submit = (checkin.LOGIN_SUBMIT_SHA256, (250, 560, 470, 610))
+
+        def ocr(path, psm='11'):
+            if psm == '6':
+                return [account_placeholder] if path == initial else [expected_user]
+            if path == password_filled:
+                return [title, tab, submit]
+            return [title, tab, password_placeholder, submit]
+
+        expected_page = account_page(checkin.EXPECTED_USER)
+        with patch.object(checkin, 'private_ocr_lines', side_effect=ocr), \
+             patch.object(checkin, 'verification_required_ocr', return_value=False), \
+             patch.object(checkin, 'capture_private_screenshot', side_effect=[username_filled, password_filled]), \
+             patch.object(checkin, 'wait_for_account_ui', return_value=(expected_page, 'AUTHENTICATED_EXPECTED')), \
+             patch.object(probe, 'adb') as adb, patch.object(probe, 'send_text') as send_text:
+            ui, state = checkin.login_expected_account(None, 'LOGIN_FORM_OCR')
+
+        self.assertIs(ui, expected_page)
+        self.assertEqual(state, 'AUTHENTICATED_EXPECTED')
+        self.assertTrue(checkin.LOGIN_USERNAME_VERIFIED_THIS_RUN)
+        self.assertTrue(checkin.EXPECTED_ACCOUNT_VERIFIED_THIS_RUN)
+        self.assertEqual([call.args[0] for call in send_text.call_args_list], [checkin.EXPECTED_USER, checkin.PASSWORD])
+        self.assertEqual(adb.call_args_list, [
+            unittest.mock.call('shell', 'input', 'tap', '360', '295'),
+            unittest.mock.call('shell', 'input', 'tap', '360', '418'),
+            unittest.mock.call('shell', 'input', 'tap', '360', '585'),
+        ])
+
+    def test_ocr_login_wrong_username_readback_never_fills_password_or_submits(self):
+        initial = Path(_EVIDENCE_TMP.name) / 'synthetic-login-initial-wrong.png'
+        username_filled = Path(_EVIDENCE_TMP.name) / 'synthetic-login-user-wrong.png'
+        checkin.OCR_LOGIN_FORM_PATH = initial
+        title = (checkin.LOGIN_TITLE_SHA256, (330, 80, 390, 105))
+        tab = (checkin.LOGIN_ACCOUNT_TAB_SHA256, (50, 160, 210, 190))
+        account_placeholder = (checkin.LOGIN_ACCOUNT_PLACEHOLDER_SHA256, (140, 280, 500, 320))
+        wrong_digest = hashlib.sha256(b'wrong@example.invalid').hexdigest()
+        wrong_user = (wrong_digest, (140, 280, 500, 320))
+        password_placeholder = (checkin.LOGIN_PASSWORD_PLACEHOLDER_SHA256, (50, 400, 210, 430))
+        submit = (checkin.LOGIN_SUBMIT_SHA256, (250, 560, 470, 610))
+
+        def ocr(path, psm='11'):
+            if psm == '6':
+                return [account_placeholder] if path == initial else [wrong_user]
+            return [title, tab, password_placeholder, submit]
+
+        with patch.object(checkin, 'private_ocr_lines', side_effect=ocr), \
+             patch.object(checkin, 'verification_required_ocr', return_value=False), \
+             patch.object(checkin, 'capture_private_screenshot', return_value=username_filled), \
+             patch.object(checkin, 'wait_for_account_ui') as wait, \
+             patch.object(probe, 'adb') as adb, patch.object(probe, 'send_text') as send_text, \
+             contextlib.redirect_stdout(io.StringIO()):
+            ui, state = checkin.login_expected_account(None, 'LOGIN_FORM_OCR')
+
+        self.assertIsNone(ui)
+        self.assertEqual(state, 'UNKNOWN')
+        self.assertEqual(send_text.call_count, 1)
+        self.assertEqual(send_text.call_args.args[0], checkin.EXPECTED_USER)
+        adb.assert_called_once_with('shell', 'input', 'tap', '360', '295')
+        wait.assert_not_called()
+        self.assertFalse(checkin.LOGIN_USERNAME_VERIFIED_THIS_RUN)
+        self.assertFalse(checkin.EXPECTED_ACCOUNT_VERIFIED_THIS_RUN)
+
+    def test_ocr_login_verification_challenge_blocks_all_credential_input_and_submit(self):
+        image_path = Path(_EVIDENCE_TMP.name) / 'synthetic-login-captcha.png'
+        checkin.OCR_LOGIN_FORM_PATH = image_path
+        with patch.object(checkin, 'verification_required_ocr', return_value=True), \
+             patch.object(probe, 'adb') as adb, patch.object(probe, 'send_text') as send_text, \
+             contextlib.redirect_stdout(io.StringIO()):
+            ui, state = checkin.login_expected_account(None, 'LOGIN_FORM_OCR')
+        self.assertIsNone(ui)
+        self.assertEqual(state, 'VERIFICATION_REQUIRED')
+        adb.assert_not_called()
+        send_text.assert_not_called()
+
+    def test_ocr_login_challenge_after_input_never_submits_login(self):
+        initial = Path(_EVIDENCE_TMP.name) / 'synthetic-login-challenge-initial.png'
+        username_filled = Path(_EVIDENCE_TMP.name) / 'synthetic-login-challenge-user.png'
+        password_filled = Path(_EVIDENCE_TMP.name) / 'synthetic-login-challenge-password.png'
+        title = (checkin.LOGIN_TITLE_SHA256, (330, 80, 390, 105))
+        tab = (checkin.LOGIN_ACCOUNT_TAB_SHA256, (50, 160, 210, 190))
+        account_placeholder = (checkin.LOGIN_ACCOUNT_PLACEHOLDER_SHA256, (140, 280, 500, 320))
+        expected_digest = hashlib.sha256(checkin.EXPECTED_USER.casefold().encode()).hexdigest()
+        expected_user = (expected_digest, (140, 280, 500, 320))
+        password_placeholder = (checkin.LOGIN_PASSWORD_PLACEHOLDER_SHA256, (50, 400, 210, 430))
+        submit = (checkin.LOGIN_SUBMIT_SHA256, (250, 560, 470, 610))
+
+        def ocr(path, psm='11'):
+            if psm == '6':
+                return [account_placeholder] if path == initial else [expected_user]
+            return [title, tab, submit] if path == password_filled else [title, tab, password_placeholder, submit]
+
+        for challenge_at, expected_adb_calls, expected_text_calls in (
+            (2, 1, 1),  # after the username readback
+            (3, 2, 2),  # immediately before submission
+        ):
+            checkin.OCR_LOGIN_FORM_PATH = initial
+            with self.subTest(challenge_at=challenge_at), \
+                 patch.object(checkin, 'private_ocr_lines', side_effect=ocr), \
+                 patch.object(checkin, 'verification_required_ocr', side_effect=(
+                     (False, True) if challenge_at == 2 else (False, False, True)
+                 )), \
+                 patch.object(checkin, 'capture_private_screenshot', side_effect=[username_filled, password_filled]), \
+                 patch.object(checkin, 'wait_for_account_ui') as wait, \
+                 patch.object(probe, 'adb') as adb, patch.object(probe, 'send_text') as send_text, \
+                 contextlib.redirect_stdout(io.StringIO()):
+                ui, state = checkin.login_expected_account(None, 'LOGIN_FORM_OCR')
+            self.assertIsNone(ui)
+            self.assertEqual(state, 'VERIFICATION_REQUIRED')
+            self.assertEqual(adb.call_count, expected_adb_calls)
+            self.assertEqual(send_text.call_count, expected_text_calls)
+            wait.assert_not_called()
+            self.assertFalse(checkin.EXPECTED_ACCOUNT_VERIFIED_THIS_RUN)
+
+    def test_verify_mode_ocr_login_challenge_never_reaches_checkin_controls(self):
+        summary = Path(_EVIDENCE_TMP.name) / 'verify-ocr-login-blocked.txt'
+        summary.write_text('', encoding='utf-8')
+        env = {
+            'NCAT_USERNAME': checkin.EXPECTED_USER,
+            'NCAT_PASSWORD': 'mock-only-not-a-real-secret',
+            'CHECKIN_MODE': 'verify',
+            'GITHUB_STEP_SUMMARY': str(summary),
+        }
+        with patch.dict(os.environ, env, clear=True), \
+             patch.object(checkin, 'start_app_and_wait_for_account_ui', return_value=(None, 'LOGIN_FORM_OCR')), \
+             patch.object(checkin, 'login_expected_account', return_value=(None, 'VERIFICATION_REQUIRED')), \
+             patch.object(probe, 'node_tap') as tap, patch.object(probe, 'adb') as adb, \
+             contextlib.redirect_stdout(io.StringIO()):
+            result = checkin.run()
+        self.assertEqual(result, 1)
+        tap.assert_not_called()
+        adb.assert_not_called()
+        lines = summary.read_text(encoding='utf-8').splitlines()
+        self.assertEqual(lines[4], 'entry_click_attempted=no')
+        self.assertEqual(lines[5], 'confirmation_click_attempted=no')
+        self.assertEqual(lines[3], 'attempted_routes=none')
+        self.assertEqual(lines[6], 'result_code=STOP_VERIFICATION_REQUIRED')
+
+    def test_verify_mode_accessibility_challenge_stops_with_explicit_code(self):
+        summary = Path(_EVIDENCE_TMP.name) / 'verify-accessibility-challenge.txt'
+        summary.write_text('', encoding='utf-8')
+        env = {
+            'NCAT_USERNAME': checkin.EXPECTED_USER,
+            'NCAT_PASSWORD': 'mock-only-not-a-real-secret',
+            'CHECKIN_MODE': 'verify',
+            'GITHUB_STEP_SUMMARY': str(summary),
+        }
+        with patch.dict(os.environ, env, clear=True), \
+             patch.object(checkin, 'start_app_and_wait_for_account_ui', return_value=(None, 'VERIFICATION_REQUIRED')), \
+             patch.object(checkin, 'login_expected_account') as login, \
+             patch.object(probe, 'node_tap') as tap, patch.object(probe, 'adb') as adb, \
+             contextlib.redirect_stdout(io.StringIO()):
+            result = checkin.run()
+        self.assertEqual(result, 1)
+        login.assert_not_called()
+        tap.assert_not_called()
+        adb.assert_not_called()
+        lines = summary.read_text(encoding='utf-8').splitlines()
+        self.assertEqual(lines[3], 'attempted_routes=none')
+        self.assertEqual(lines[4], 'entry_click_attempted=no')
+        self.assertEqual(lines[5], 'confirmation_click_attempted=no')
+        self.assertEqual(lines[6], 'result_code=STOP_VERIFICATION_REQUIRED')
 
     def test_post_login_waits_through_login_form_until_account_page(self):
         account = account_page(checkin.EXPECTED_USER)

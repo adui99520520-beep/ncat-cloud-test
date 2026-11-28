@@ -46,6 +46,18 @@ MY_TAB_SHA256 = '7f1d9dd04cd1c7b8d8ab488980624bde64ea370ebafc9eb7b1c4d8dc757c976
 MY_TAB_REGION = (600, 1100, 710, 1190)
 GUEST_ACCOUNT_LABEL_SHA256 = '70b03a96d5545d93802d8c2bda657c1e07434926b397a4cefa60ca6776bc35a0'
 GUEST_ACCOUNT_LABEL_REGION = (210, 270, 410, 365)
+LOGIN_TITLE_SHA256 = 'afc7352ab0ba85d36f6339a14ddf862a9c53499241daf776e5f5ffcfa3dd4b4a'
+LOGIN_TITLE_REGION = (300, 60, 420, 130)
+LOGIN_ACCOUNT_TAB_SHA256 = '164c7afc61581e9e8c4408d3f9b9363c8e8d5aad337f49a5983644857e4ca52b'
+LOGIN_ACCOUNT_TAB_REGION = (40, 140, 220, 220)
+LOGIN_ACCOUNT_PLACEHOLDER_SHA256 = '40a5927435eece4cc9e41b944cf501c17e518c78873c6f94b2a64a3f87162cb0'
+LOGIN_ACCOUNT_FIELD_REGION = (110, 250, 650, 350)
+LOGIN_PASSWORD_PLACEHOLDER_SHA256 = '7320d4aeab6434a74880b7f151061c06cff88e2119fd1cf1521d955826b73024'
+LOGIN_PASSWORD_FIELD_REGION = (40, 370, 280, 470)
+LOGIN_SUBMIT_SHA256 = '6527c9361a2f469c5275afcb5d06e53013367cd231995de13dc7218711388382'
+LOGIN_SUBMIT_REGION = (20, 530, 700, 640)
+LOGIN_ACCOUNT_TAP_POINT = (360, 295)
+LOGIN_PASSWORD_TAP_POINT = (360, 418)
 # Prefer the last known working line, but start with the app's current line and
 # visit every other supported line at most once.
 PREFERRED_SERVERS = ('精品3', '精品1', '精品2', '优化1', '精品5')
@@ -54,6 +66,7 @@ PASSWORD = ''
 AUTHENTICATED = False
 EXPECTED_ACCOUNT_VERIFIED_THIS_RUN = False
 LOGIN_USERNAME_VERIFIED_THIS_RUN = False
+OCR_LOGIN_FORM_PATH = None
 INITIAL_STATUS_AVAILABLE = False
 ATTEMPTED_SERVERS = set()
 IDENTITY_BLOCKED = False
@@ -67,7 +80,7 @@ CONFIRM_CLICK_ATTEMPTED = False
 SUMMARY_RESULT_CODE = 'NOT_STARTED'
 SUMMARY_RESULT_CODES = frozenset((
     'NOT_STARTED', 'STOP_INVALID_MODE', 'STOP_ACCOUNT_CONFIG',
-    'STOP_IDENTITY_UNVERIFIED', 'STOP_APP_UI_UNKNOWN', 'STOP_STATUS_UNKNOWN',
+    'STOP_IDENTITY_UNVERIFIED', 'STOP_VERIFICATION_REQUIRED', 'STOP_APP_UI_UNKNOWN', 'STOP_STATUS_UNKNOWN',
     'ALREADY_CHECKED_IN', 'VERIFY_STATUS_AVAILABLE', 'CHECKIN_IN_PROGRESS',
     'CHECKIN_COMPLETE', 'CHECKIN_STOP', 'STOP_ERROR', 'STOP_NETWORK_IO_EXHAUSTED',
 ))
@@ -311,19 +324,41 @@ def classify_account_ui(root):
 
 def verification_required(root):
     """Block actual verification challenges, not unselected login-method labels."""
+    for node in root.iter():
+        values = ' '.join((node.get('text', ''), node.get('content-desc', ''),
+                           node.get('resource-id', ''))).lower()
+        if verification_required_text(values):
+            return True
+        if ('验证码' in values or 'captcha' in values) and node.get('class', '').endswith('EditText'):
+            return True
+    return False
+
+
+def verification_required_text(value):
     challenge_markers = (
         '请输入验证码', '输入验证码', '验证码错误', '验证码不正确', '验证码已过期',
         '滑动验证', '人机验证', '安全验证', '验证身份', '图形验证',
         'captcha', 'verify you are human', 'verification code required',
     )
-    for node in root.iter():
-        values = ' '.join((node.get('text', ''), node.get('content-desc', ''),
-                           node.get('resource-id', ''))).lower()
-        if any(marker in values for marker in challenge_markers):
-            return True
-        if ('验证码' in values or 'captcha' in values) and node.get('class', '').endswith('EditText'):
-            return True
-    return False
+    value = str(value or '').lower()
+    return any(marker in value for marker in challenge_markers)
+
+
+def verification_required_ocr(image_path):
+    """Check an encrypted-evidence screenshot in memory without emitting OCR text."""
+    if not image_path or not Path(image_path).is_file():
+        return False
+    try:
+        result = subprocess.run(
+            ['tesseract', str(image_path), 'stdout', '-l', 'chi_sim+eng', '--psm', '11'],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+            check=False,
+        )
+        return verification_required_text(result.stdout.decode('utf-8', errors='ignore'))
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def tap_my_tab_from_verified_ui(ui):
@@ -373,15 +408,20 @@ def tap_guest_login_from_screenshot(image_path):
 
 def tap_guest_login_and_capture(image_path):
     """Tap a uniquely identified guest entry, then keep a private post-tap screenshot."""
+    global OCR_LOGIN_FORM_PATH
     if not tap_guest_login_from_screenshot(image_path):
         return False
     time.sleep(1)
-    capture_private_screenshot('01-after-guest-login')
+    post_login_path = capture_private_screenshot('01-after-guest-login')
+    if login_form_ocr_controls(post_login_path):
+        OCR_LOGIN_FORM_PATH = post_login_path
     return True
 
 
 def wait_for_account_ui(timeout=APP_UI_READY_TIMEOUT, post_login=False):
     """Wait only a bounded time for an unambiguous account or login UI."""
+    global OCR_LOGIN_FORM_PATH
+    OCR_LOGIN_FORM_PATH = None
     deadline = time.monotonic() + max(0.0, timeout)
     last_error_class = ''
     my_navigation_tapped = False
@@ -402,25 +442,43 @@ def wait_for_account_ui(timeout=APP_UI_READY_TIMEOUT, post_login=False):
                 return ui, state
             if state == 'UNKNOWN' and not guest_login_tapped:
                 image_path = capture_private_screenshot('00-login-navigation')
+                if post_login and verification_required_ocr(image_path):
+                    return None, 'VERIFICATION_REQUIRED'
+                if login_form_ocr_controls(image_path):
+                    OCR_LOGIN_FORM_PATH = image_path
+                    return None, 'LOGIN_FORM_OCR'
                 guest_login_tapped = tap_guest_login_and_capture(image_path)
+                if OCR_LOGIN_FORM_PATH:
+                    return None, 'LOGIN_FORM_OCR'
             if state == 'UNKNOWN' and not guest_login_tapped and not my_navigation_tapped:
                 my_navigation_tapped = tap_my_tab_from_verified_ui(ui)
                 if my_navigation_tapped:
                     time.sleep(1)
                     image_path = capture_private_screenshot('00-after-my-tab')
                     guest_login_tapped = tap_guest_login_and_capture(image_path)
+                    if OCR_LOGIN_FORM_PATH:
+                        return None, 'LOGIN_FORM_OCR'
         except Exception as exc:
             last_error_class = type(exc).__name__
             try:
                 image_path = capture_private_screenshot('00-login-navigation')
+                if post_login and verification_required_ocr(image_path):
+                    return None, 'VERIFICATION_REQUIRED'
+                if login_form_ocr_controls(image_path):
+                    OCR_LOGIN_FORM_PATH = image_path
+                    return None, 'LOGIN_FORM_OCR'
                 if not guest_login_tapped:
                     guest_login_tapped = tap_guest_login_and_capture(image_path)
+                    if OCR_LOGIN_FORM_PATH:
+                        return None, 'LOGIN_FORM_OCR'
                 if not guest_login_tapped and not my_navigation_tapped:
                     my_navigation_tapped = tap_my_tab_from_screenshot(image_path)
                     if my_navigation_tapped:
                         time.sleep(1)
                         image_path = capture_private_screenshot('00-after-my-tab')
                         guest_login_tapped = tap_guest_login_and_capture(image_path)
+                        if OCR_LOGIN_FORM_PATH:
+                            return None, 'LOGIN_FORM_OCR'
             except Exception as navigation_exc:
                 last_error_class = type(navigation_exc).__name__
         remaining = deadline - time.monotonic()
@@ -522,6 +580,27 @@ def lines_in_region(lines, digest, region):
     left, top, right, bottom = region
     return [box for found, box in lines if found == digest and
             left <= box[0] < box[2] <= right and top <= box[1] < box[3] <= bottom]
+
+
+def login_form_ocr_controls(image_path, account_digest=LOGIN_ACCOUNT_PLACEHOLDER_SHA256,
+                            password_placeholder='present'):
+    """Return the unique login button only for the exact known account/password form."""
+    if password_placeholder not in ('present', 'absent'):
+        return None
+    ocr11 = private_ocr_lines(image_path, psm='11')
+    ocr6 = private_ocr_lines(image_path, psm='6')
+    title = lines_in_region(ocr11, LOGIN_TITLE_SHA256, LOGIN_TITLE_REGION)
+    account_tab = lines_in_region(ocr11, LOGIN_ACCOUNT_TAB_SHA256, LOGIN_ACCOUNT_TAB_REGION)
+    account_field = lines_in_region(ocr6, account_digest, LOGIN_ACCOUNT_FIELD_REGION)
+    password_field = lines_in_region(ocr11, LOGIN_PASSWORD_PLACEHOLDER_SHA256, LOGIN_PASSWORD_FIELD_REGION)
+    submit = lines_in_region(ocr11, LOGIN_SUBMIT_SHA256, LOGIN_SUBMIT_REGION)
+    if len(title) != 1 or len(account_tab) != 1 or len(account_field) != 1 or len(submit) != 1:
+        return None
+    if password_placeholder == 'present' and len(password_field) != 1:
+        return None
+    if password_placeholder == 'absent' and password_field:
+        return None
+    return submit[0]
 
 
 def known_startup_server_picker(image_path):
@@ -996,6 +1075,8 @@ def attempt_on_server(server, initial_ui):
 def login_expected_account(ui, state):
     """Sign in only from a uniquely recognized login form using the fixed bot account."""
     global EXPECTED_ACCOUNT_VERIFIED_THIS_RUN, LOGIN_USERNAME_VERIFIED_THIS_RUN
+    if state == 'LOGIN_FORM_OCR':
+        return login_expected_account_ocr(OCR_LOGIN_FORM_PATH)
     if state == 'LOGGED_OUT':
         user_nodes = p.nodes_by_id(ui, 'txt_user')
         if len(user_nodes) != 1:
@@ -1081,6 +1162,72 @@ def login_expected_account(ui, state):
     return ui, state
 
 
+def login_expected_account_ocr(image_path):
+    """Use fixed form coordinates only while exact OCR fingerprints stay unique."""
+    global EXPECTED_ACCOUNT_VERIFIED_THIS_RUN, LOGIN_USERNAME_VERIFIED_THIS_RUN
+    if not image_path:
+        print('RESULT=STOP_LOGIN_FORM_OCR_NOT_UNIQUE', flush=True)
+        return None, 'UNKNOWN'
+    if verification_required_ocr(image_path):
+        print('RESULT=STOP_VERIFICATION_REQUIRED_NO_CHECKIN', flush=True)
+        return None, 'VERIFICATION_REQUIRED'
+    if not login_form_ocr_controls(image_path):
+        print('RESULT=STOP_LOGIN_FORM_OCR_NOT_UNIQUE', flush=True)
+        return None, 'UNKNOWN'
+
+    account_x, account_y = LOGIN_ACCOUNT_TAP_POINT
+    p.adb('shell', 'input', 'tap', str(account_x), str(account_y))
+    p.send_text(USERNAME)
+    username_path = capture_private_screenshot('01-ocr-username-filled')
+    if verification_required_ocr(username_path):
+        print('RESULT=STOP_VERIFICATION_REQUIRED_NO_CHECKIN', flush=True)
+        return None, 'VERIFICATION_REQUIRED'
+    if not login_form_ocr_controls(
+        username_path, account_digest=EXPECTED_USER_SHA256, password_placeholder='present'
+    ):
+        print('RESULT=STOP_USERNAME_OCR_NOT_VERIFIED', flush=True)
+        return None, 'UNKNOWN'
+    LOGIN_USERNAME_VERIFIED_THIS_RUN = True
+
+    password_x, password_y = LOGIN_PASSWORD_TAP_POINT
+    p.adb('shell', 'input', 'tap', str(password_x), str(password_y))
+    p.send_text(PASSWORD)
+    password_path = capture_private_screenshot('02-ocr-password-filled')
+    if verification_required_ocr(password_path):
+        print('RESULT=STOP_VERIFICATION_REQUIRED_NO_CHECKIN', flush=True)
+        return None, 'VERIFICATION_REQUIRED'
+    submit_bounds = login_form_ocr_controls(
+        password_path, account_digest=EXPECTED_USER_SHA256, password_placeholder='absent'
+    )
+    if not submit_bounds:
+        print('RESULT=STOP_LOGIN_FORM_OCR_NOT_VERIFIED_BEFORE_SUBMIT', flush=True)
+        return None, 'UNKNOWN'
+
+    left, top, right, bottom = submit_bounds
+    p.adb('shell', 'input', 'tap', str((left + right) // 2), str((top + bottom) // 2))
+    ui, state = wait_for_account_ui(post_login=True)
+    if state in ('AUTHENTICATED_OTHER_ACCOUNT', 'OTHER_EMAIL_VISIBLE'):
+        print('RESULT=STOP_OTHER_ACCOUNT_DETECTED_AFTER_LOGIN', flush=True)
+        return None, state
+    if state == 'AUTHENTICATED_EXPECTED':
+        EXPECTED_ACCOUNT_VERIFIED_THIS_RUN = True
+    elif (
+        state == 'AUTHENTICATED_IDENTITY_UNVERIFIED'
+        and LOGIN_USERNAME_VERIFIED_THIS_RUN
+        and account_screen(ui)
+        and account_identity_status(ui) == 'UNVERIFIED'
+    ):
+        EXPECTED_ACCOUNT_VERIFIED_THIS_RUN = True
+        state = 'AUTHENTICATED_EXPECTED'
+    else:
+        print('RESULT=STOP_EXPECTED_ACCOUNT_IDENTITY_NOT_VERIFIED', flush=True)
+        return None, state
+    if not authenticated_account_screen(ui):
+        print('RESULT=STOP_EXPECTED_ACCOUNT_IDENTITY_NOT_VERIFIED', flush=True)
+        return None, state
+    return ui, state
+
+
 def main():
     global USERNAME, PASSWORD, AUTHENTICATED, EXPECTED_ACCOUNT_VERIFIED_THIS_RUN
     global LOGIN_USERNAME_VERIFIED_THIS_RUN, INITIAL_STATUS_AVAILABLE, IDENTITY_BLOCKED
@@ -1118,15 +1265,21 @@ def main():
         return 1
 
     ui, state = start_app_and_wait_for_account_ui()
-    if state in ('LOGIN_FORM', 'LOGGED_OUT'):
+    if state in ('LOGIN_FORM', 'LOGIN_FORM_OCR', 'LOGGED_OUT'):
         ui, state = login_expected_account(ui, state)
         if ui is None:
             SUMMARY_IDENTITY_STATUS = identity_summary_code(state)
-            SUMMARY_RESULT_CODE = 'STOP_IDENTITY_UNVERIFIED'
+            SUMMARY_RESULT_CODE = (
+                'STOP_VERIFICATION_REQUIRED' if state == 'VERIFICATION_REQUIRED'
+                else 'STOP_IDENTITY_UNVERIFIED'
+            )
             return 1
     if state != 'AUTHENTICATED_EXPECTED' or not authenticated_account_screen(ui):
         SUMMARY_IDENTITY_STATUS = identity_summary_code(state)
-        if state in ('AUTHENTICATED_OTHER_ACCOUNT', 'AUTHENTICATED_IDENTITY_UNVERIFIED', 'OTHER_EMAIL_VISIBLE'):
+        if state == 'VERIFICATION_REQUIRED':
+            SUMMARY_RESULT_CODE = 'STOP_VERIFICATION_REQUIRED'
+            print('RESULT=STOP_VERIFICATION_REQUIRED_NO_CHECKIN', flush=True)
+        elif state in ('AUTHENTICATED_OTHER_ACCOUNT', 'AUTHENTICATED_IDENTITY_UNVERIFIED', 'OTHER_EMAIL_VISIBLE'):
             SUMMARY_RESULT_CODE = 'STOP_IDENTITY_UNVERIFIED'
             print('RESULT=STOP_ACCOUNT_IDENTITY_UNVERIFIED_NO_CHECKIN')
         else:
