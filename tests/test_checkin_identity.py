@@ -465,7 +465,10 @@ class CheckinIdentityTests(unittest.TestCase):
             timeouts.append(timeout)
             return next(answers)
 
-        with patch.object(probe, 'read_ui', side_effect=read_ui), patch.object(checkin.time, 'sleep'):
+        with patch.object(probe, 'read_ui', side_effect=read_ui), \
+             patch.object(checkin, 'capture_private_screenshot', return_value=None), \
+             patch.object(checkin, 'private_ocr_lines', return_value=[]), \
+             patch.object(checkin.time, 'sleep'):
             ui, state = checkin.wait_for_account_ui(timeout=60)
         self.assertIs(ui, login)
         self.assertEqual(state, 'LOGIN_FORM')
@@ -494,6 +497,18 @@ class CheckinIdentityTests(unittest.TestCase):
         self.assertEqual(state, 'AUTHENTICATED_EXPECTED')
         adb.assert_called_once_with('shell', 'input', 'tap', '650', '1156')
 
+    def test_invalid_accessibility_bounds_fall_back_to_unique_ocr_region(self):
+        misleading = ET.fromstring(
+            '<hierarchy>' + xml_node('tab', '我的', 'bounds="[10,10][50,30]"') + '</hierarchy>'
+        )
+        image_path = Path(_EVIDENCE_TMP.name) / 'private-home.png'
+        box = (626, 1137, 674, 1176)
+        with patch.object(checkin, 'capture_private_screenshot', return_value=image_path), \
+             patch.object(checkin, 'private_ocr_lines', return_value=[(checkin.MY_TAB_SHA256, box)]), \
+             patch.object(probe, 'adb') as adb:
+            self.assertTrue(checkin.tap_my_tab_from_verified_ui(misleading))
+        adb.assert_called_once_with('shell', 'input', 'tap', '650', '1156')
+
     def test_ui_dump_timeout_uses_unique_ocr_navigation_once(self):
         account = account_page(checkin.EXPECTED_USER)
         image_path = Path(_EVIDENCE_TMP.name) / 'private-home.png'
@@ -507,7 +522,7 @@ class CheckinIdentityTests(unittest.TestCase):
 
         self.assertIs(ui, account)
         self.assertEqual(state, 'AUTHENTICATED_EXPECTED')
-        self.assertEqual(capture.call_count, 2)
+        self.assertEqual(capture.call_count, 3)
         self.assertEqual(ocr.call_count, 3)
         adb.assert_called_once_with('shell', 'input', 'tap', '650', '1156')
 
@@ -533,6 +548,7 @@ class CheckinIdentityTests(unittest.TestCase):
         login = login_page()
         home_path = Path(_EVIDENCE_TMP.name) / 'private-home.png'
         guest_path = Path(_EVIDENCE_TMP.name) / 'private-guest.png'
+        post_login_path = Path(_EVIDENCE_TMP.name) / 'private-login.png'
         my_box = (626, 1137, 674, 1176)
         guest_box = (239, 292, 375, 343)
 
@@ -544,7 +560,7 @@ class CheckinIdentityTests(unittest.TestCase):
             return [(checkin.MY_TAB_SHA256, my_box)]
 
         with patch.object(probe, 'read_ui', side_effect=[TimeoutError('read_ui'), TimeoutError('read_ui'), login]), \
-             patch.object(checkin, 'capture_private_screenshot', side_effect=[home_path, guest_path]), \
+             patch.object(checkin, 'capture_private_screenshot', side_effect=[home_path, guest_path, guest_path, post_login_path]), \
              patch.object(checkin, 'private_ocr_lines', side_effect=ocr_for_screen), \
              patch.object(probe, 'adb') as adb, patch.object(checkin.time, 'sleep'):
             ui, state = checkin.wait_for_account_ui(timeout=30)

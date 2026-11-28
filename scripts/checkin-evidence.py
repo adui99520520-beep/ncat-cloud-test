@@ -331,14 +331,13 @@ def tap_my_tab_from_verified_ui(ui):
     my_tabs = p.exact_text_nodes(ui, '我的') if ui is not None else []
     if len(my_tabs) == 1:
         bounds = node_bounds(my_tabs[0])
-        if not bounds or not (
+        if bounds and (
             MY_TAB_REGION[0] <= bounds[0] < bounds[2] <= MY_TAB_REGION[2]
             and MY_TAB_REGION[1] <= bounds[1] < bounds[3] <= MY_TAB_REGION[3]
         ):
-            return False
-        p.node_tap(my_tabs[0])
-        return True
-    if my_tabs:
+            p.node_tap(my_tabs[0])
+            return True
+    elif my_tabs:
         return False
     image_path = capture_private_screenshot('00-home-navigation')
     return tap_my_tab_from_screenshot(image_path)
@@ -350,6 +349,7 @@ def tap_my_tab_from_screenshot(image_path):
         return False
     left, top, right, bottom = matches[0]
     p.adb('shell', 'input', 'tap', str((left + right) // 2), str((top + bottom) // 2))
+    print('APP_UI_MY_TAB_NAVIGATION=OCR_CLICKED', flush=True)
     return True
 
 
@@ -367,6 +367,7 @@ def tap_guest_login_from_screenshot(image_path):
         return False
     left, top, right, bottom = guest[0]
     p.adb('shell', 'input', 'tap', str((left + right) // 2), str((top + bottom) // 2))
+    print('APP_UI_GUEST_LOGIN_NAVIGATION=OCR_CLICKED', flush=True)
     return True
 
 
@@ -393,16 +394,28 @@ def wait_for_account_ui(timeout=APP_UI_READY_TIMEOUT, post_login=False):
             if state == 'UNKNOWN' and not guest_login_tapped:
                 image_path = capture_private_screenshot('00-login-navigation')
                 guest_login_tapped = tap_guest_login_from_screenshot(image_path)
+                if guest_login_tapped:
+                    time.sleep(1)
+                    capture_private_screenshot('01-after-guest-login')
             if state == 'UNKNOWN' and not guest_login_tapped and not my_navigation_tapped:
                 my_navigation_tapped = tap_my_tab_from_verified_ui(ui)
+                if my_navigation_tapped:
+                    time.sleep(1)
+                    capture_private_screenshot('00-after-my-tab')
         except Exception as exc:
             last_error_class = type(exc).__name__
             try:
                 image_path = capture_private_screenshot('00-login-navigation')
                 if not guest_login_tapped:
                     guest_login_tapped = tap_guest_login_from_screenshot(image_path)
+                    if guest_login_tapped:
+                        time.sleep(1)
+                        capture_private_screenshot('01-after-guest-login')
                 if not guest_login_tapped and not my_navigation_tapped:
                     my_navigation_tapped = tap_my_tab_from_screenshot(image_path)
+                    if my_navigation_tapped:
+                        time.sleep(1)
+                        capture_private_screenshot('00-after-my-tab')
             except Exception as navigation_exc:
                 last_error_class = type(navigation_exc).__name__
         remaining = deadline - time.monotonic()
