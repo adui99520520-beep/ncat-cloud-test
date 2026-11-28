@@ -42,7 +42,7 @@ def read_ui(timeout=45):
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise subprocess.TimeoutExpired('read_ui', timeout)
-    adb('shell', 'uiautomator', 'dump', '/sdcard/ui.xml', timeout=remaining)
+    adb('shell', 'uiautomator', 'dump', '--compressed', '/sdcard/ui.xml', timeout=remaining)
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise subprocess.TimeoutExpired('read_ui', timeout)

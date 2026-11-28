@@ -768,13 +768,19 @@ class CheckinIdentityTests(unittest.TestCase):
 
     def test_ui_dump_and_retrieval_share_one_deadline(self):
         seen = []
+        commands = []
         def fake_adb(*args, **kwargs):
             seen.append(kwargs['timeout'])
+            commands.append(args)
             return b'<hierarchy/>' if kwargs.get('capture') else b''
         with patch.object(probe, 'adb', side_effect=fake_adb), \
              patch.object(probe.time, 'monotonic', side_effect=[100.0, 100.0, 104.0]):
             probe.read_ui(timeout=10)
         self.assertEqual(seen, [10.0, 6.0])
+        self.assertEqual(commands, [
+            ('shell', 'uiautomator', 'dump', '--compressed', '/sdcard/ui.xml'),
+            ('exec-out', 'cat', '/sdcard/ui.xml'),
+        ])
 
     def test_picker_selects_only_uniquely_recognized_startup_route(self):
         image = Path(_EVIDENCE_TMP.name) / 'startup-test.png'
