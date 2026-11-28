@@ -471,7 +471,7 @@ class CheckinIdentityTests(unittest.TestCase):
         self.assertEqual(state, 'LOGIN_FORM')
         self.assertTrue(timeouts and all(0 < timeout <= checkin.APP_UI_COMMAND_TIMEOUT for timeout in timeouts))
         self.assertGreater(max(timeouts), 5)
-        self.assertEqual(checkin.APP_UI_COMMAND_TIMEOUT, 45)
+        self.assertEqual(checkin.APP_UI_COMMAND_TIMEOUT, 12)
 
         with patch.object(probe, 'read_ui') as read_ui_mock:
             ui, state = checkin.wait_for_account_ui(timeout=0)
@@ -494,6 +494,22 @@ class CheckinIdentityTests(unittest.TestCase):
         self.assertEqual(state, 'AUTHENTICATED_EXPECTED')
         adb.assert_called_once_with('shell', 'input', 'tap', '650', '1156')
 
+    def test_ui_dump_timeout_uses_unique_ocr_navigation_once(self):
+        account = account_page(checkin.EXPECTED_USER)
+        image_path = Path(_EVIDENCE_TMP.name) / 'private-home.png'
+        box = (626, 1137, 674, 1176)
+        with patch.object(probe, 'read_ui', side_effect=[TimeoutError('read_ui'), TimeoutError('read_ui'), account]), \
+             patch.object(checkin, 'capture_private_screenshot', return_value=image_path) as capture, \
+             patch.object(checkin, 'private_ocr_lines', return_value=[(checkin.MY_TAB_SHA256, box)]) as ocr, \
+             patch.object(probe, 'adb') as adb, patch.object(checkin.time, 'sleep'):
+            ui, state = checkin.wait_for_account_ui(timeout=30)
+
+        self.assertIs(ui, account)
+        self.assertEqual(state, 'AUTHENTICATED_EXPECTED')
+        capture.assert_called_once_with('00-home-navigation')
+        ocr.assert_called_once()
+        adb.assert_called_once_with('shell', 'input', 'tap', '650', '1156')
+
     def test_home_webview_without_unique_my_tab_fingerprint_never_taps(self):
         unknown = ET.fromstring('<hierarchy><node class="android.webkit.WebView"/></hierarchy>')
         image_path = Path(_EVIDENCE_TMP.name) / 'private-home.png'
@@ -510,6 +526,12 @@ class CheckinIdentityTests(unittest.TestCase):
                  patch.object(probe, 'adb') as adb:
                 self.assertFalse(checkin.tap_my_tab_from_verified_ui(unknown))
                 adb.assert_not_called()
+
+        with patch.object(checkin, 'capture_private_screenshot', return_value=image_path), \
+             patch.object(checkin, 'private_ocr_lines', return_value=[]), \
+             patch.object(probe, 'adb') as adb:
+            self.assertFalse(checkin.tap_my_tab_from_verified_ui(None))
+            adb.assert_not_called()
 
     def test_server_picker_ocr_is_hash_and_resolution_gated(self):
         image_path = Path(_EVIDENCE_TMP.name) / 'synthetic-server-picker.png'

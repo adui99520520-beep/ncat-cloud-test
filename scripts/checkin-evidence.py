@@ -27,7 +27,7 @@ ALLOWED_SERVERS = ('精品1', '精品2', '精品3', '优化1', '精品5')
 APP_UI_READY_TIMEOUT = 90
 APP_UI_POLL_INTERVAL = 2
 APP_UI_STARTUP_DELAY = 30
-APP_UI_COMMAND_TIMEOUT = 45
+APP_UI_COMMAND_TIMEOUT = 12
 SERVER_PICKER_SCREEN_SIZE = (720, 1280)
 SERVER_PICKER_CLOSE_POINT = (649, 560)
 SERVER_PICKER_TITLE_REGION = (240, 520, 500, 610)
@@ -326,7 +326,7 @@ def verification_required(root):
 
 def tap_my_tab_from_verified_ui(ui):
     """Navigate only via one exact accessibility label or its OCR fingerprint."""
-    my_tabs = p.exact_text_nodes(ui, '我的')
+    my_tabs = p.exact_text_nodes(ui, '我的') if ui is not None else []
     if len(my_tabs) == 1:
         bounds = node_bounds(my_tabs[0])
         if not bounds or not (
@@ -351,7 +351,7 @@ def wait_for_account_ui(timeout=APP_UI_READY_TIMEOUT, post_login=False):
     """Wait only a bounded time for an unambiguous account or login UI."""
     deadline = time.monotonic() + max(0.0, timeout)
     last_error_class = ''
-    attempted_my_navigation = False
+    my_navigation_tapped = False
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -366,11 +366,15 @@ def wait_for_account_ui(timeout=APP_UI_READY_TIMEOUT, post_login=False):
             state = classify_account_ui(ui)
             if state != 'UNKNOWN' and not (post_login and state in ('LOGIN_FORM', 'LOGGED_OUT')):
                 return ui, state
-            if state == 'UNKNOWN' and not attempted_my_navigation:
-                attempted_my_navigation = True
-                tap_my_tab_from_verified_ui(ui)
+            if state == 'UNKNOWN' and not my_navigation_tapped:
+                my_navigation_tapped = tap_my_tab_from_verified_ui(ui)
         except Exception as exc:
             last_error_class = type(exc).__name__
+            if not my_navigation_tapped:
+                try:
+                    my_navigation_tapped = tap_my_tab_from_verified_ui(None)
+                except Exception as navigation_exc:
+                    last_error_class = type(navigation_exc).__name__
         remaining = deadline - time.monotonic()
         if remaining > 0:
             time.sleep(min(APP_UI_POLL_INTERVAL, remaining))
