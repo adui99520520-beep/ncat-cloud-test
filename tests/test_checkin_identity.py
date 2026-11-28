@@ -479,6 +479,38 @@ class CheckinIdentityTests(unittest.TestCase):
         self.assertEqual(state, 'UNKNOWN')
         read_ui_mock.assert_not_called()
 
+    def test_home_webview_uses_only_unique_ocr_my_tab_fingerprint(self):
+        unknown = ET.fromstring('<hierarchy><node class="android.webkit.WebView"/></hierarchy>')
+        account = account_page(checkin.EXPECTED_USER)
+        image_path = Path(_EVIDENCE_TMP.name) / 'private-home.png'
+        box = (626, 1137, 674, 1176)
+        with patch.object(probe, 'read_ui', side_effect=[unknown, account]), \
+             patch.object(checkin, 'capture_private_screenshot', return_value=image_path), \
+             patch.object(checkin, 'private_ocr_lines', return_value=[(checkin.MY_TAB_SHA256, box)]), \
+             patch.object(probe, 'adb') as adb, patch.object(checkin.time, 'sleep'):
+            ui, state = checkin.wait_for_account_ui(timeout=10)
+
+        self.assertIs(ui, account)
+        self.assertEqual(state, 'AUTHENTICATED_EXPECTED')
+        adb.assert_called_once_with('shell', 'input', 'tap', '650', '1156')
+
+    def test_home_webview_without_unique_my_tab_fingerprint_never_taps(self):
+        unknown = ET.fromstring('<hierarchy><node class="android.webkit.WebView"/></hierarchy>')
+        image_path = Path(_EVIDENCE_TMP.name) / 'private-home.png'
+        candidates = [
+            [],
+            [(checkin.MY_TAB_SHA256, (626, 1137, 674, 1176)),
+             (checkin.MY_TAB_SHA256, (626, 1137, 674, 1176))],
+            [(checkin.MY_TAB_SHA256, (626, 900, 674, 940))],
+        ]
+        for lines in candidates:
+            with self.subTest(candidate_count=len(lines)), \
+                 patch.object(checkin, 'capture_private_screenshot', return_value=image_path), \
+                 patch.object(checkin, 'private_ocr_lines', return_value=lines), \
+                 patch.object(probe, 'adb') as adb:
+                self.assertFalse(checkin.tap_my_tab_from_verified_ui(unknown))
+                adb.assert_not_called()
+
     def test_server_picker_ocr_is_hash_and_resolution_gated(self):
         image_path = Path(_EVIDENCE_TMP.name) / 'synthetic-server-picker.png'
         header = 'synthetic-modal-header'

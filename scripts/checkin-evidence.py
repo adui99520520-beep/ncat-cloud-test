@@ -42,6 +42,8 @@ SERVER_PICKER_BLOCKED_LINE_SHA256 = frozenset((
 STARTUP_ROUTE_SHA256 = '55bc1fa66a5ebf812a58144def91f048060ca09ad3bcfbd4e735ac143829a05e'
 IMMERSIVE_TITLE_SHA256 = 'aa71767d04e2f704ff06501779731c070bfdc96efc2b3fe948c4de33c88fd94b'
 IMMERSIVE_BUTTON_SHA256 = '2d01727feba29c4d72b8ac64b9d73d02c77c42b19798de2d105d4e51c6a807bf'
+MY_TAB_SHA256 = '7f1d9dd04cd1c7b8d8ab488980624bde64ea370ebafc9eb7b1c4d8dc757c976a'
+MY_TAB_REGION = (600, 1100, 710, 1190)
 # Prefer the last known working line, but start with the app's current line and
 # visit every other supported line at most once.
 PREFERRED_SERVERS = ('精品3', '精品1', '精品2', '优化1', '精品5')
@@ -322,6 +324,29 @@ def verification_required(root):
     return False
 
 
+def tap_my_tab_from_verified_ui(ui):
+    """Navigate only via one exact accessibility label or its OCR fingerprint."""
+    my_tabs = p.exact_text_nodes(ui, '我的')
+    if len(my_tabs) == 1:
+        bounds = node_bounds(my_tabs[0])
+        if not bounds or not (
+            MY_TAB_REGION[0] <= bounds[0] < bounds[2] <= MY_TAB_REGION[2]
+            and MY_TAB_REGION[1] <= bounds[1] < bounds[3] <= MY_TAB_REGION[3]
+        ):
+            return False
+        p.node_tap(my_tabs[0])
+        return True
+    if my_tabs:
+        return False
+    image_path = capture_private_screenshot('00-home-navigation')
+    matches = lines_in_region(private_ocr_lines(image_path), MY_TAB_SHA256, MY_TAB_REGION)
+    if len(matches) != 1:
+        return False
+    left, top, right, bottom = matches[0]
+    p.adb('shell', 'input', 'tap', str((left + right) // 2), str((top + bottom) // 2))
+    return True
+
+
 def wait_for_account_ui(timeout=APP_UI_READY_TIMEOUT, post_login=False):
     """Wait only a bounded time for an unambiguous account or login UI."""
     deadline = time.monotonic() + max(0.0, timeout)
@@ -342,10 +367,8 @@ def wait_for_account_ui(timeout=APP_UI_READY_TIMEOUT, post_login=False):
             if state != 'UNKNOWN' and not (post_login and state in ('LOGIN_FORM', 'LOGGED_OUT')):
                 return ui, state
             if state == 'UNKNOWN' and not attempted_my_navigation:
-                my_tabs = p.exact_text_nodes(ui, '我的')
-                if len(my_tabs) == 1:
-                    attempted_my_navigation = True
-                    p.node_tap(my_tabs[0])
+                attempted_my_navigation = True
+                tap_my_tab_from_verified_ui(ui)
         except Exception as exc:
             last_error_class = type(exc).__name__
         remaining = deadline - time.monotonic()
