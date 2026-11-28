@@ -44,6 +44,8 @@ IMMERSIVE_TITLE_SHA256 = 'aa71767d04e2f704ff06501779731c070bfdc96efc2b3fe948c4de
 IMMERSIVE_BUTTON_SHA256 = '2d01727feba29c4d72b8ac64b9d73d02c77c42b19798de2d105d4e51c6a807bf'
 MY_TAB_SHA256 = '7f1d9dd04cd1c7b8d8ab488980624bde64ea370ebafc9eb7b1c4d8dc757c976a'
 MY_TAB_REGION = (600, 1100, 710, 1190)
+GUEST_ACCOUNT_LABEL_SHA256 = '70b03a96d5545d93802d8c2bda657c1e07434926b397a4cefa60ca6776bc35a0'
+GUEST_ACCOUNT_LABEL_REGION = (210, 270, 410, 365)
 # Prefer the last known working line, but start with the app's current line and
 # visit every other supported line at most once.
 PREFERRED_SERVERS = ('精品3', '精品1', '精品2', '优化1', '精品5')
@@ -339,10 +341,31 @@ def tap_my_tab_from_verified_ui(ui):
     if my_tabs:
         return False
     image_path = capture_private_screenshot('00-home-navigation')
+    return tap_my_tab_from_screenshot(image_path)
+
+
+def tap_my_tab_from_screenshot(image_path):
     matches = lines_in_region(private_ocr_lines(image_path), MY_TAB_SHA256, MY_TAB_REGION)
     if len(matches) != 1:
         return False
     left, top, right, bottom = matches[0]
+    p.adb('shell', 'input', 'tap', str((left + right) // 2), str((top + bottom) // 2))
+    return True
+
+
+def tap_guest_login_from_screenshot(image_path):
+    """Open login only when both the guest label and personal-tab fingerprint are unique."""
+    guest = lines_in_region(
+        private_ocr_lines(image_path, psm='6'),
+        GUEST_ACCOUNT_LABEL_SHA256,
+        GUEST_ACCOUNT_LABEL_REGION,
+    )
+    if len(guest) != 1:
+        return False
+    my_tab = lines_in_region(private_ocr_lines(image_path), MY_TAB_SHA256, MY_TAB_REGION)
+    if len(my_tab) != 1:
+        return False
+    left, top, right, bottom = guest[0]
     p.adb('shell', 'input', 'tap', str((left + right) // 2), str((top + bottom) // 2))
     return True
 
@@ -352,6 +375,7 @@ def wait_for_account_ui(timeout=APP_UI_READY_TIMEOUT, post_login=False):
     deadline = time.monotonic() + max(0.0, timeout)
     last_error_class = ''
     my_navigation_tapped = False
+    guest_login_tapped = False
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -366,15 +390,21 @@ def wait_for_account_ui(timeout=APP_UI_READY_TIMEOUT, post_login=False):
             state = classify_account_ui(ui)
             if state != 'UNKNOWN' and not (post_login and state in ('LOGIN_FORM', 'LOGGED_OUT')):
                 return ui, state
-            if state == 'UNKNOWN' and not my_navigation_tapped:
+            if state == 'UNKNOWN' and not guest_login_tapped:
+                image_path = capture_private_screenshot('00-login-navigation')
+                guest_login_tapped = tap_guest_login_from_screenshot(image_path)
+            if state == 'UNKNOWN' and not guest_login_tapped and not my_navigation_tapped:
                 my_navigation_tapped = tap_my_tab_from_verified_ui(ui)
         except Exception as exc:
             last_error_class = type(exc).__name__
-            if not my_navigation_tapped:
-                try:
-                    my_navigation_tapped = tap_my_tab_from_verified_ui(None)
-                except Exception as navigation_exc:
-                    last_error_class = type(navigation_exc).__name__
+            try:
+                image_path = capture_private_screenshot('00-login-navigation')
+                if not guest_login_tapped:
+                    guest_login_tapped = tap_guest_login_from_screenshot(image_path)
+                if not guest_login_tapped and not my_navigation_tapped:
+                    my_navigation_tapped = tap_my_tab_from_screenshot(image_path)
+            except Exception as navigation_exc:
+                last_error_class = type(navigation_exc).__name__
         remaining = deadline - time.monotonic()
         if remaining > 0:
             time.sleep(min(APP_UI_POLL_INTERVAL, remaining))
@@ -424,9 +454,9 @@ def capture_private_screenshot(label):
     return image_path
 
 
-def private_ocr_lines(image_path):
+def private_ocr_lines(image_path, psm='11'):
     """Return in-memory OCR line hashes and boxes; never print page text."""
-    if not image_path or not Path(image_path).is_file():
+    if not image_path or not Path(image_path).is_file() or psm not in ('6', '11'):
         return []
     try:
         image = Path(image_path).read_bytes()
@@ -436,7 +466,7 @@ def private_ocr_lines(image_path):
             return []
         import io
         result = subprocess.run(
-            ['tesseract', str(image_path), 'stdout', '-l', 'chi_sim+eng', '--psm', '11', 'tsv'],
+            ['tesseract', str(image_path), 'stdout', '-l', 'chi_sim+eng', '--psm', psm, 'tsv'],
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             timeout=10,

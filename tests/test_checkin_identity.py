@@ -500,15 +500,59 @@ class CheckinIdentityTests(unittest.TestCase):
         box = (626, 1137, 674, 1176)
         with patch.object(probe, 'read_ui', side_effect=[TimeoutError('read_ui'), TimeoutError('read_ui'), account]), \
              patch.object(checkin, 'capture_private_screenshot', return_value=image_path) as capture, \
-             patch.object(checkin, 'private_ocr_lines', return_value=[(checkin.MY_TAB_SHA256, box)]) as ocr, \
+             patch.object(checkin, 'private_ocr_lines', side_effect=lambda _p, psm='11':
+                          [(checkin.MY_TAB_SHA256, box)] if psm == '11' else []) as ocr, \
              patch.object(probe, 'adb') as adb, patch.object(checkin.time, 'sleep'):
             ui, state = checkin.wait_for_account_ui(timeout=30)
 
         self.assertIs(ui, account)
         self.assertEqual(state, 'AUTHENTICATED_EXPECTED')
-        capture.assert_called_once_with('00-home-navigation')
-        ocr.assert_called_once()
+        self.assertEqual(capture.call_count, 2)
+        self.assertEqual(ocr.call_count, 3)
         adb.assert_called_once_with('shell', 'input', 'tap', '650', '1156')
+
+    def test_guest_login_requires_unique_guest_and_personal_tab_fingerprints(self):
+        image_path = Path(_EVIDENCE_TMP.name) / 'private-guest.png'
+        guest = (checkin.GUEST_ACCOUNT_LABEL_SHA256, (239, 292, 375, 343))
+        my_tab = (checkin.MY_TAB_SHA256, (626, 1138, 672, 1176))
+        with patch.object(checkin, 'private_ocr_lines', side_effect=lambda _p, psm='11':
+                          [guest] if psm == '6' else [my_tab]), \
+             patch.object(probe, 'adb') as adb:
+            self.assertTrue(checkin.tap_guest_login_from_screenshot(image_path))
+        adb.assert_called_once_with('shell', 'input', 'tap', '307', '317')
+
+        for outputs in (([], [my_tab]), ([guest], []), ([guest, guest], [my_tab]),
+                        ([guest], [my_tab, my_tab])):
+            with self.subTest(guest_hits=len(outputs[0]), my_hits=len(outputs[1])), \
+                 patch.object(checkin, 'private_ocr_lines', side_effect=outputs), \
+                 patch.object(probe, 'adb') as adb:
+                self.assertFalse(checkin.tap_guest_login_from_screenshot(image_path))
+                adb.assert_not_called()
+
+    def test_ui_dump_timeouts_can_reach_login_form_without_checkin_controls(self):
+        login = login_page()
+        home_path = Path(_EVIDENCE_TMP.name) / 'private-home.png'
+        guest_path = Path(_EVIDENCE_TMP.name) / 'private-guest.png'
+        my_box = (626, 1137, 674, 1176)
+        guest_box = (239, 292, 375, 343)
+
+        def ocr_for_screen(_path, psm='11'):
+            if _path == home_path:
+                return [(checkin.MY_TAB_SHA256, my_box)] if psm == '11' else []
+            if psm == '6':
+                return [(checkin.GUEST_ACCOUNT_LABEL_SHA256, guest_box)]
+            return [(checkin.MY_TAB_SHA256, my_box)]
+
+        with patch.object(probe, 'read_ui', side_effect=[TimeoutError('read_ui'), TimeoutError('read_ui'), login]), \
+             patch.object(checkin, 'capture_private_screenshot', side_effect=[home_path, guest_path]), \
+             patch.object(checkin, 'private_ocr_lines', side_effect=ocr_for_screen), \
+             patch.object(probe, 'adb') as adb, patch.object(checkin.time, 'sleep'):
+            ui, state = checkin.wait_for_account_ui(timeout=30)
+
+        self.assertIs(ui, login)
+        self.assertEqual(state, 'LOGIN_FORM')
+        self.assertEqual(adb.call_args_list[0].args, ('shell', 'input', 'tap', '650', '1156'))
+        self.assertEqual(adb.call_args_list[1].args, ('shell', 'input', 'tap', '307', '317'))
 
     def test_home_webview_without_unique_my_tab_fingerprint_never_taps(self):
         unknown = ET.fromstring('<hierarchy><node class="android.webkit.WebView"/></hierarchy>')
