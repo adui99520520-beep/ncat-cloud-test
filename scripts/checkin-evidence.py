@@ -26,8 +26,14 @@ EXPECTED_USER_SHA256 = 'f5d1b7f756ff854bb84f45a7692f67688bae24338a1e607c748d9d02
 ALLOWED_SERVERS = ('精品1', '精品2', '精品3', '优化1', '精品5')
 APP_UI_READY_TIMEOUT = 90
 APP_UI_POLL_INTERVAL = 2
-APP_UI_STARTUP_DELAY = 30
 APP_UI_COMMAND_TIMEOUT = 12
+CHECKIN_TARGET_WAIT_TIMEOUT = 90
+CHECKIN_POLL_INTERVAL = 1.0
+OVERLAY_OCR_TIMEOUT = 3
+AD_TEXT_MARKERS = ('广告', '推广', '赞助', 'sponsored', 'advertisement')
+POPUP_CONTAINER_MARKERS = ('dialog', 'popup', 'modal', 'overlay')
+SEMANTIC_CLOSE_LABELS = frozenset(('关闭', '关闭广告', '跳过', '跳过广告', 'close', 'closead', 'skip', 'skipad'))
+X_CLOSE_LABELS = frozenset(('x', '×', '✕', '✖'))
 SERVER_PICKER_SCREEN_SIZE = (720, 1280)
 SERVER_PICKER_CLOSE_POINT = (649, 560)
 SERVER_PICKER_TITLE_REGION = (240, 520, 500, 610)
@@ -60,8 +66,7 @@ LOGIN_SUBMIT_SHA256_VARIANTS = frozenset((LOGIN_SUBMIT_SHA256, LOGIN_SUBMIT_SHA2
 LOGIN_SUBMIT_REGION = (20, 530, 700, 640)
 LOGIN_ACCOUNT_TAP_POINT = (360, 295)
 LOGIN_PASSWORD_TAP_POINT = (360, 418)
-# Prefer the last known working line, but start with the app's current line and
-# visit every other supported line at most once.
+# Use the explicitly requested priority; visit each supported line at most once.
 PREFERRED_SERVERS = ('精品3', '精品1', '精品2', '优化1', '精品5')
 USERNAME = ''
 PASSWORD = ''
@@ -173,7 +178,7 @@ def has_network_io_error(value):
     return bool(re.search(r'网络[i1l]/?[o0]异常|network[i1l]/?[o0]exception', value, re.I)) or '网络io异常' in value
 
 
-def image_has_network_io_error(image_path):
+def image_has_network_io_error(image_path, timeout=10):
     """OCR the disposable screenshot in memory; never emit OCR text to Actions logs."""
     if not image_path or not Path(image_path).is_file():
         return False
@@ -182,7 +187,7 @@ def image_has_network_io_error(image_path):
             ['tesseract', str(image_path), 'stdout', '-l', 'chi_sim+eng', '--psm', '11'],
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            timeout=10,
+            timeout=max(0.1, timeout),
             check=False,
         )
         return has_network_io_error(result.stdout.decode('utf-8', errors='ignore'))
@@ -190,14 +195,21 @@ def image_has_network_io_error(image_path):
         return False
 
 
-def network_io_error(root=None, image_path=None, inspect_logcat=True):
+def network_io_error(root=None, image_path=None, inspect_logcat=True, timeout=APP_UI_COMMAND_TIMEOUT):
     if any(has_network_io_error(value) for value in texts(root)):
         return True
-    if image_has_network_io_error(image_path):
+    deadline = time.monotonic() + max(0.0, timeout)
+    remaining = deadline - time.monotonic()
+    if remaining > 0 and image_has_network_io_error(image_path, timeout=min(10, remaining)):
         return True
     if inspect_logcat:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
         try:
-            logcat = p.adb('logcat', '-d', '-t', '350', capture=True).decode('utf-8', errors='ignore')
+            logcat = p.adb(
+                'logcat', '-d', '-t', '350', capture=True, timeout=remaining
+            ).decode('utf-8', errors='ignore')
             if has_network_io_error(logcat):
                 return True
         except Exception:
@@ -225,6 +237,190 @@ def countdown_values(root):
     return values
 
 
+def private_ocr_text(image_path, timeout=OVERLAY_OCR_TIMEOUT):
+    """Read possible ad/countdown words in memory; never persist or print OCR text."""
+    if not image_path or not Path(image_path).is_file():
+        return ''
+    try:
+        result = subprocess.run(
+            ['tesseract', str(image_path), 'stdout', '-l', 'chi_sim+eng', '--psm', '11'],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=max(0.1, timeout),
+            check=False,
+        )
+        return result.stdout.decode('utf-8', errors='ignore')
+    except (OSError, subprocess.SubprocessError):
+        return ''
+
+
+def has_countdown_text(value):
+    value = compact_text(value)
+    return '倒计时' in value or bool(re.search(r'\d{1,3}\s*(?:秒|s)(?:后|内|可)?|skipin\d{1,3}', value, re.I))
+
+
+def parent_nodes(root):
+    return {child: parent for parent in root.iter() for child in parent}
+
+
+def node_labels(node):
+    return tuple(compact_text(value) for value in (node.get('text', ''), node.get('content-desc', '')) if value.strip())
+
+
+def node_is_visible_enabled(node):
+    return node.get('visible-to-user') == 'true' and node.get('enabled') == 'true'
+
+
+def node_has_bounds(node):
+    bounds = node_bounds(node)
+    return bool(bounds and bounds[2] > bounds[0] and bounds[3] > bounds[1])
+
+
+def is_ad_content_node(node, parents):
+    current = node
+    while current is not None:
+        values = ' '.join((current.get('resource-id', ''), current.get('class', ''),
+                           current.get('text', ''), current.get('content-desc', ''))).lower()
+        if any(marker in values for marker in ('adview', 'ad_container', 'advert', 'sponsored', 'promotion', '推广', '广告')):
+            return True
+        current = parents.get(current)
+    return False
+
+
+def _actionable_semantic_node(root, label_node, parents, role_markers=()):
+    """Return a visible button-like node for one label, never a broad clickable card."""
+    current = label_node
+    is_label_node = True
+    while current is not None:
+        resource_id = current.get('resource-id', '').lower()
+        class_name = current.get('class', '').lower()
+        button_role = 'button' in class_name or any(marker in resource_id for marker in role_markers)
+        self_clickable = is_label_node and current.get('clickable') == 'true'
+        parent_button = not is_label_node and button_role
+        if (node_is_visible_enabled(current) and node_has_bounds(current)
+                and (self_clickable or button_role or parent_button)):
+            return current
+        current = parents.get(current)
+        is_label_node = False
+    return None
+
+
+def find_today_signin_target(root):
+    """Find visible, enabled semantic check-in entries; ignore ad descendants."""
+    if root is None:
+        return {}
+    parents = parent_nodes(root)
+    matches = {}
+    for node in root.iter():
+        if '今日签到' not in node_labels(node):
+            continue
+        if is_ad_content_node(node, parents):
+            continue
+        target = _actionable_semantic_node(
+            root, node, parents, role_markers=('accelerate', 'checkin', 'signin', 'sign_in')
+        )
+        if target is not None:
+            matches[node_bounds(target)] = target
+    return matches
+
+
+def _popup_structure_present(root):
+    return any(
+        any(marker in (node.get('resource-id', '') + ' ' + node.get('class', '')).lower()
+            for marker in POPUP_CONTAINER_MARKERS)
+        for node in root.iter()
+    )
+
+
+def _close_control_targets(root):
+    if root is None:
+        return {}
+    parents = parent_nodes(root)
+    matches = {}
+    for node in root.iter():
+        labels = node_labels(node)
+        close_label = next((label for label in labels if label in SEMANTIC_CLOSE_LABELS or label in X_CLOSE_LABELS), '')
+        if not close_label:
+            continue
+        target = _actionable_semantic_node(
+            root, node, parents, role_markers=('close', 'dismiss', 'skip')
+        )
+        if target is None:
+            continue
+        if close_label in X_CLOSE_LABELS:
+            chain = []
+            current = node
+            while current is not None:
+                chain.append(' '.join((current.get('resource-id', ''), current.get('content-desc', ''),
+                                       current.get('class', ''))).lower())
+                current = parents.get(current)
+            if not any(marker in value for value in chain for marker in ('close', 'dismiss', 'skip', 'dialog', 'popup', 'modal', 'overlay')):
+                continue
+        matches[node_bounds(target)] = (target, close_label)
+    return matches
+
+
+def inspect_ad_popup(root, image_path=None, deadline=None, allow_dismiss=True):
+    """Dismiss only one explicit close/skip control; countdowns and uncertain overlays wait."""
+    tree_values = texts(root) if root is not None else []
+    tree_joined = compact_text(' '.join(tree_values))
+    countdown = (bool(countdown_values(root)) if root is not None else False) or has_countdown_text(tree_joined)
+    close_targets = _close_control_targets(root)
+    popup_structure = _popup_structure_present(root) if root is not None else False
+    node_metadata = compact_text(' '.join(
+        node.get('resource-id', '') + ' ' + node.get('class', '') for node in root.iter()
+    )) if root is not None else ''
+    webview_present = root is not None and any('webview' in node.get('class', '').lower() for node in root.iter())
+    ocr_text = ''
+    if image_path is not None or webview_present or popup_structure or close_targets or countdown:
+        remaining = max(0.1, deadline - time.monotonic()) if deadline is not None else OVERLAY_OCR_TIMEOUT
+        if image_path is None:
+            image_path = capture_private_screenshot('03-ad-overlay-scan', timeout=min(8, remaining))
+        ocr_text = private_ocr_text(image_path, timeout=min(OVERLAY_OCR_TIMEOUT, remaining))
+    ocr_compact = compact_text(ocr_text)
+    countdown = countdown or has_countdown_text(ocr_compact)
+    ad_marker = any(marker in tree_joined or marker in node_metadata or marker in ocr_compact
+                    for marker in AD_TEXT_MARKERS + ('adview', 'ad_container', 'advert'))
+    close_words_without_control = any(
+        marker in ocr_compact for marker in ('关闭', '跳过', 'close', 'skip', '×', '✕')
+    ) and not close_targets
+
+    if countdown:
+        return 'WAIT'
+    if len(close_targets) > 1:
+        return 'WAIT'
+    if len(close_targets) == 1:
+        target, label = next(iter(close_targets.values()))
+        explicit_skip = label in ('跳过', '跳过广告', 'skip', 'skipad')
+        explicit_close = label in ('关闭广告', 'closead')
+        target_hint = ' '.join((target.get('resource-id', ''), target.get('content-desc', ''),
+                                target.get('class', ''))).lower()
+        explicit_close = explicit_close or (
+            label in ('关闭', 'close') and any(marker in target_hint for marker in ('close', 'dismiss'))
+        )
+        if popup_structure or ad_marker or explicit_skip or explicit_close:
+            if not allow_dismiss:
+                return 'WAIT'
+            p.node_tap(target)
+            print('AD_OVERLAY=DISMISSED_UNIQUE_CONTROL', flush=True)
+            return 'DISMISSED'
+        return 'WAIT'
+    if popup_structure or close_words_without_control:
+        return 'WAIT'
+    if root is None:
+        if not image_path or not Path(image_path).is_file():
+            return 'WAIT'
+        known_fingerprints = {
+            MY_TAB_SHA256, GUEST_ACCOUNT_LABEL_SHA256, LOGIN_TITLE_SHA256,
+            LOGIN_ACCOUNT_TAB_SHA256, STARTUP_ROUTE_SHA256,
+        }
+        remaining = max(0.1, deadline - time.monotonic()) if deadline is not None else 10
+        if not any(digest in known_fingerprints
+                   for digest, _ in private_ocr_lines(image_path, timeout=min(10, remaining))):
+            return 'WAIT'
+    return 'CLEAR'
+
+
 def record_countdown(root, entry_time, seen):
     for value in countdown_values(root):
         if value in seen:
@@ -233,7 +429,7 @@ def record_countdown(root, entry_time, seen):
         line = f't+{time.monotonic() - entry_time:.2f}s {value}'
         with COUNTDOWN_LOG.open('a', encoding='utf-8') as output:
             output.write(line + '\n')
-        print('COUNTDOWN_OBSERVED=' + value, flush=True)
+        print('COUNTDOWN_OBSERVED=YES', flush=True)
 
 
 def account_screen(root):
@@ -346,7 +542,7 @@ def verification_required_text(value):
     return any(marker in value for marker in challenge_markers)
 
 
-def verification_required_ocr(image_path):
+def verification_required_ocr(image_path, timeout=10):
     """Check an encrypted-evidence screenshot in memory without emitting OCR text."""
     if not image_path or not Path(image_path).is_file():
         return False
@@ -355,7 +551,7 @@ def verification_required_ocr(image_path):
             ['tesseract', str(image_path), 'stdout', '-l', 'chi_sim+eng', '--psm', '11'],
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            timeout=10,
+            timeout=max(0.1, timeout),
             check=False,
         )
         return verification_required_text(result.stdout.decode('utf-8', errors='ignore'))
@@ -363,7 +559,7 @@ def verification_required_ocr(image_path):
         return False
 
 
-def tap_my_tab_from_verified_ui(ui):
+def tap_my_tab_from_verified_ui(ui, image_path=None, timeout=10):
     """Navigate only via one exact accessibility label or its OCR fingerprint."""
     my_tabs = p.exact_text_nodes(ui, '我的') if ui is not None else []
     if len(my_tabs) == 1:
@@ -376,12 +572,16 @@ def tap_my_tab_from_verified_ui(ui):
             return True
     elif my_tabs:
         return False
-    image_path = capture_private_screenshot('00-home-navigation')
-    return tap_my_tab_from_screenshot(image_path)
+    capture_budget = min(8, max(0.1, timeout / 2))
+    if image_path is None:
+        image_path = capture_private_screenshot('00-home-navigation', timeout=capture_budget)
+    return tap_my_tab_from_screenshot(image_path, timeout=max(0.1, timeout - capture_budget))
 
 
-def tap_my_tab_from_screenshot(image_path):
-    matches = lines_in_region(private_ocr_lines(image_path), MY_TAB_SHA256, MY_TAB_REGION)
+def tap_my_tab_from_screenshot(image_path, timeout=10):
+    matches = lines_in_region(
+        private_ocr_lines(image_path, timeout=max(0.1, timeout)), MY_TAB_SHA256, MY_TAB_REGION
+    )
     if len(matches) != 1:
         return False
     left, top, right, bottom = matches[0]
@@ -390,16 +590,18 @@ def tap_my_tab_from_screenshot(image_path):
     return True
 
 
-def tap_guest_login_from_screenshot(image_path):
+def tap_guest_login_from_screenshot(image_path, timeout=10):
     """Open login only when both the guest label and personal-tab fingerprint are unique."""
     guest = lines_in_region(
-        private_ocr_lines(image_path, psm='6'),
+        private_ocr_lines(image_path, psm='6', timeout=max(0.1, timeout / 2)),
         GUEST_ACCOUNT_LABEL_SHA256,
         GUEST_ACCOUNT_LABEL_REGION,
     )
     if len(guest) != 1:
         return False
-    my_tab = lines_in_region(private_ocr_lines(image_path), MY_TAB_SHA256, MY_TAB_REGION)
+    my_tab = lines_in_region(
+        private_ocr_lines(image_path, timeout=max(0.1, timeout / 2)), MY_TAB_SHA256, MY_TAB_REGION
+    )
     if len(my_tab) != 1:
         return False
     left, top, right, bottom = guest[0]
@@ -408,14 +610,13 @@ def tap_guest_login_from_screenshot(image_path):
     return True
 
 
-def tap_guest_login_and_capture(image_path):
+def tap_guest_login_and_capture(image_path, timeout=10):
     """Tap a uniquely identified guest entry, then keep a private post-tap screenshot."""
     global OCR_LOGIN_FORM_PATH
-    if not tap_guest_login_from_screenshot(image_path):
+    if not tap_guest_login_from_screenshot(image_path, timeout=timeout):
         return False
-    time.sleep(1)
-    post_login_path = capture_private_screenshot('01-after-guest-login')
-    if login_form_ocr_controls(post_login_path):
+    post_login_path = capture_private_screenshot('01-after-guest-login', timeout=min(8, timeout))
+    if login_form_ocr_controls(post_login_path, timeout=max(0.1, timeout - 8)):
         OCR_LOGIN_FORM_PATH = post_login_path
     return True
 
@@ -428,11 +629,8 @@ def wait_for_account_ui(timeout=APP_UI_READY_TIMEOUT, post_login=False):
     last_error_class = ''
     my_navigation_tapped = False
     guest_login_tapped = False
+    startup_route_tapped = False
     while True:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            break
-        dismiss_immersive_confirmation()
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
@@ -440,45 +638,113 @@ def wait_for_account_ui(timeout=APP_UI_READY_TIMEOUT, post_login=False):
         try:
             ui = p.read_ui(timeout=call_timeout)
             state = classify_account_ui(ui)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            image_path = capture_private_screenshot('00-ui-ad-overlay-scan', timeout=min(8, remaining))
+            overlay = inspect_ad_popup(ui, image_path, deadline=deadline)
+            if overlay != 'CLEAR':
+                if overlay == 'WAIT':
+                    time.sleep(min(CHECKIN_POLL_INTERVAL, max(0.05, remaining)))
+                continue
+            if dismiss_immersive_confirmation(image_path=image_path, deadline=deadline):
+                continue
+            if state == 'UNKNOWN' and not startup_route_tapped:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                startup_route_tapped = select_startup_route_from_screenshot(image_path, timeout=remaining)
+                if startup_route_tapped:
+                    continue
             if state != 'UNKNOWN' and not (post_login and state in ('LOGIN_FORM', 'LOGGED_OUT')):
                 return ui, state
             if state == 'UNKNOWN' and not guest_login_tapped:
-                image_path = capture_private_screenshot('00-login-navigation')
-                if post_login and verification_required_ocr(image_path):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                if post_login and verification_required_ocr(image_path, timeout=remaining):
                     return None, 'VERIFICATION_REQUIRED'
-                if login_form_ocr_controls(image_path):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                if login_form_ocr_controls(image_path, timeout=remaining):
                     OCR_LOGIN_FORM_PATH = image_path
                     return None, 'LOGIN_FORM_OCR'
-                guest_login_tapped = tap_guest_login_and_capture(image_path)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                guest_login_tapped = tap_guest_login_and_capture(image_path, timeout=remaining)
                 if OCR_LOGIN_FORM_PATH:
                     return None, 'LOGIN_FORM_OCR'
             if state == 'UNKNOWN' and not guest_login_tapped and not my_navigation_tapped:
-                my_navigation_tapped = tap_my_tab_from_verified_ui(ui)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                my_navigation_tapped = tap_my_tab_from_verified_ui(ui, timeout=remaining)
                 if my_navigation_tapped:
-                    time.sleep(1)
-                    image_path = capture_private_screenshot('00-after-my-tab')
-                    guest_login_tapped = tap_guest_login_and_capture(image_path)
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    image_path = capture_private_screenshot('00-after-my-tab', timeout=min(8, max(0.1, remaining / 2)))
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    guest_login_tapped = tap_guest_login_and_capture(image_path, timeout=remaining)
                     if OCR_LOGIN_FORM_PATH:
                         return None, 'LOGIN_FORM_OCR'
         except Exception as exc:
             last_error_class = type(exc).__name__
             try:
-                image_path = capture_private_screenshot('00-login-navigation')
-                if post_login and verification_required_ocr(image_path):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                image_path = capture_private_screenshot('00-login-navigation', timeout=min(8, remaining))
+                overlay = inspect_ad_popup(None, image_path, deadline=deadline)
+                if overlay != 'CLEAR':
+                    if overlay == 'WAIT':
+                        time.sleep(min(CHECKIN_POLL_INTERVAL, max(0.05, remaining)))
+                    continue
+                if dismiss_immersive_confirmation(image_path=image_path, deadline=deadline):
+                    continue
+                if not startup_route_tapped:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    startup_route_tapped = select_startup_route_from_screenshot(image_path, timeout=remaining)
+                    if startup_route_tapped:
+                        continue
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                if post_login and verification_required_ocr(image_path, timeout=remaining):
                     return None, 'VERIFICATION_REQUIRED'
-                if login_form_ocr_controls(image_path):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                if login_form_ocr_controls(image_path, timeout=remaining):
                     OCR_LOGIN_FORM_PATH = image_path
                     return None, 'LOGIN_FORM_OCR'
                 if not guest_login_tapped:
-                    guest_login_tapped = tap_guest_login_and_capture(image_path)
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    guest_login_tapped = tap_guest_login_and_capture(image_path, timeout=remaining)
                     if OCR_LOGIN_FORM_PATH:
                         return None, 'LOGIN_FORM_OCR'
                 if not guest_login_tapped and not my_navigation_tapped:
-                    my_navigation_tapped = tap_my_tab_from_screenshot(image_path)
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    my_navigation_tapped = tap_my_tab_from_screenshot(image_path, timeout=remaining)
                     if my_navigation_tapped:
-                        time.sleep(1)
-                        image_path = capture_private_screenshot('00-after-my-tab')
-                        guest_login_tapped = tap_guest_login_and_capture(image_path)
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        image_path = capture_private_screenshot('00-after-my-tab', timeout=min(8, max(0.1, remaining / 2)))
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        guest_login_tapped = tap_guest_login_and_capture(image_path, timeout=remaining)
                         if OCR_LOGIN_FORM_PATH:
                             return None, 'LOGIN_FORM_OCR'
             except Exception as navigation_exc:
@@ -494,10 +760,6 @@ def wait_for_account_ui(timeout=APP_UI_READY_TIMEOUT, post_login=False):
 
 def start_app_and_wait_for_account_ui():
     p.adb('shell', 'am', 'start', '-n', p.PKG + '/com.salmon.film.main.ui.SplashActivity')
-    time.sleep(APP_UI_STARTUP_DELAY)
-    dismiss_immersive_confirmation()
-    select_startup_route()
-    dismiss_immersive_confirmation()
     return wait_for_account_ui()
 
 
@@ -521,18 +783,18 @@ def tap_unique_text(root, value):
     return True
 
 
-def capture_private_screenshot(label):
+def capture_private_screenshot(label, timeout=8):
     """Save only a screenshot to the private run directory; the workflow encrypts it."""
     image_path = BASE / (label + '.png')
     try:
-        image_path.write_bytes(p.adb('exec-out', 'screencap', '-p', capture=True, timeout=8))
+        image_path.write_bytes(p.adb('exec-out', 'screencap', '-p', capture=True, timeout=max(0.1, timeout)))
     except Exception as exc:
         print('EVIDENCE_SCREENSHOT_ERROR=' + type(exc).__name__, flush=True)
         image_path = None
     return image_path
 
 
-def private_ocr_lines(image_path, psm='11', region=None):
+def private_ocr_lines(image_path, psm='11', region=None, timeout=10):
     """Return in-memory OCR line hashes and boxes; never print page text."""
     if not image_path or not Path(image_path).is_file():
         return []
@@ -566,7 +828,7 @@ def private_ocr_lines(image_path, psm='11', region=None):
             input=ocr_input,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            timeout=10,
+            timeout=max(0.1, timeout),
             check=False,
         )
         groups = {}
@@ -606,19 +868,22 @@ def lines_in_region(lines, digest, region):
 
 
 def login_form_ocr_controls(image_path, account_digest=LOGIN_ACCOUNT_PLACEHOLDER_SHA256,
-                            password_placeholder='present'):
+                            password_placeholder='present', timeout=40):
     """Return the unique login button only for the exact known account/password form."""
     if password_placeholder not in ('present', 'absent'):
         return None
-    ocr11 = private_ocr_lines(image_path, psm='11')
-    ocr6 = private_ocr_lines(image_path, psm='6')
+    per_call_timeout = max(0.1, min(10, timeout / 4))
+    ocr11 = private_ocr_lines(image_path, psm='11', timeout=per_call_timeout)
+    ocr6 = private_ocr_lines(image_path, psm='6', timeout=per_call_timeout)
     title = lines_in_region(ocr11, LOGIN_TITLE_SHA256, LOGIN_TITLE_REGION)
     account_tab = lines_in_region(ocr11, LOGIN_ACCOUNT_TAB_SHA256, LOGIN_ACCOUNT_TAB_REGION)
     account_field = lines_in_region(ocr6, account_digest, LOGIN_ACCOUNT_FIELD_REGION)
     password_field = lines_in_region(ocr11, LOGIN_PASSWORD_PLACEHOLDER_SHA256, LOGIN_PASSWORD_FIELD_REGION)
     submit = lines_in_region(ocr11, LOGIN_SUBMIT_SHA256_VARIANTS, LOGIN_SUBMIT_REGION)
     if not submit:
-        button_crop = private_ocr_lines(image_path, psm='7', region=LOGIN_SUBMIT_REGION)
+        button_crop = private_ocr_lines(
+            image_path, psm='7', region=LOGIN_SUBMIT_REGION, timeout=per_call_timeout
+        )
         submit = lines_in_region(button_crop, LOGIN_SUBMIT_SHA256_VARIANTS, LOGIN_SUBMIT_REGION)
     if len(title) != 1 or len(account_tab) != 1 or len(account_field) != 1 or len(submit) != 1:
         return None
@@ -629,9 +894,9 @@ def login_form_ocr_controls(image_path, account_digest=LOGIN_ACCOUNT_PLACEHOLDER
     return submit[0]
 
 
-def known_startup_server_picker(image_path):
+def known_startup_server_picker(image_path, timeout=10):
     """Recognize only the known startup picker; keep OCR text private and in memory."""
-    lines = private_ocr_lines(image_path)
+    lines = private_ocr_lines(image_path, timeout=timeout)
     if any(digest in SERVER_PICKER_BLOCKED_LINE_SHA256 for digest, _ in lines):
         return False
     return len(lines_in_region(lines, SERVER_PICKER_TITLE_SHA256, SERVER_PICKER_TITLE_REGION)) == 1
@@ -640,29 +905,36 @@ def known_startup_server_picker(image_path):
 def select_startup_route():
     """Enter using the previously successful route, never touching check-in controls."""
     image_path = capture_private_screenshot('00-startup-screen')
-    if not known_startup_server_picker(image_path):
+    return select_startup_route_from_screenshot(image_path)
+
+
+def select_startup_route_from_screenshot(image_path, timeout=20):
+    """Select only the uniquely recognized startup route from the current screenshot."""
+    if not known_startup_server_picker(image_path, timeout=max(0.1, timeout / 2)):
         return False
-    lines = private_ocr_lines(image_path)
+    lines = private_ocr_lines(image_path, timeout=max(0.1, timeout / 2))
     matches = lines_in_region(lines, STARTUP_ROUTE_SHA256, (25, 750, 210, 850))
     if len(matches) != 1:
         return False
     left, top, right, bottom = matches[0]
     p.adb('shell', 'input', 'tap', str((left + right) // 2), str((top + bottom) // 2))
-    time.sleep(12)
+    print('STARTUP_ROUTE=SELECTED_UNIQUE', flush=True)
     return True
 
 
-def dismiss_immersive_confirmation():
+def dismiss_immersive_confirmation(image_path=None, deadline=None):
     """Dismiss only the verified Android full-screen introduction, not app prompts."""
-    image_path = capture_private_screenshot('00-system-overlay')
-    lines = private_ocr_lines(image_path)
+    if image_path is None:
+        timeout = 8 if deadline is None else min(8, max(0.1, deadline - time.monotonic()))
+        image_path = capture_private_screenshot('00-system-overlay', timeout=timeout)
+    ocr_timeout = 10 if deadline is None else min(10, max(0.1, deadline - time.monotonic()))
+    lines = private_ocr_lines(image_path, timeout=ocr_timeout)
     titles = lines_in_region(lines, IMMERSIVE_TITLE_SHA256, (80, 160, 520, 260))
     buttons = lines_in_region(lines, IMMERSIVE_BUTTON_SHA256, (490, 365, 620, 440))
     if len(titles) != 1 or len(buttons) != 1:
         return False
     left, top, right, bottom = buttons[0]
     p.adb('shell', 'input', 'tap', str((left + right) // 2), str((top + bottom) // 2))
-    time.sleep(1.5)
     return True
 
 
@@ -682,9 +954,9 @@ def dismiss_startup_server_picker():
     return True
 
 
-def evidence(label, root=None):
+def evidence(label, root=None, timeout=8):
     """Save UI evidence only to the private run directory; encrypt it before upload."""
-    image_path = capture_private_screenshot(label)
+    image_path = capture_private_screenshot(label, timeout=timeout)
     if root is None:
         try:
             root = p.read_ui()
@@ -702,11 +974,15 @@ def evidence(label, root=None):
     return image_path
 
 
-def read_authenticated_account_screen():
+def read_authenticated_account_screen(timeout=CHECKIN_TARGET_WAIT_TIMEOUT):
     """Return to the user's account tab without touching any ad or check-in control."""
     global IDENTITY_BLOCKED, SUMMARY_IDENTITY_STATUS
+    deadline = time.monotonic() + max(0.0, timeout)
     for _ in range(3):
-        ui, state = wait_for_account_ui(timeout=30)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        ui, state = wait_for_account_ui(timeout=min(30, remaining))
         if state == 'AUTHENTICATED_EXPECTED' and authenticated_account_screen(ui):
             SUMMARY_IDENTITY_STATUS = 'VERIFIED_EXPECTED'
             return ui
@@ -714,9 +990,12 @@ def read_authenticated_account_screen():
             IDENTITY_BLOCKED = True
             SUMMARY_IDENTITY_STATUS = identity_summary_code(state)
             return None
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
         try:
             p.adb('shell', 'input', 'keyevent', '4')
-            time.sleep(1.5)
+            time.sleep(min(1.0, remaining))
         except Exception:
             break
     return None
@@ -754,7 +1033,7 @@ def go_back_to_account():
 def server_order(current):
     if current not in ALLOWED_SERVERS:
         return []
-    return [current] + [server for server in PREFERRED_SERVERS if server != current]
+    return list(PREFERRED_SERVERS)
 
 
 def switch_server(target):
@@ -850,13 +1129,13 @@ def switch_server(target):
     return 'OK', ui
 
 
-def persistent_status_after_attempt(server):
+def persistent_status_after_attempt(server, timeout=CHECKIN_TARGET_WAIT_TIMEOUT):
     global SUMMARY_TODAY_STATUS
-    ui = read_authenticated_account_screen()
+    ui = read_authenticated_account_screen(timeout=timeout)
     if ui is None:
         SUMMARY_TODAY_STATUS = 'UNKNOWN'
         return 'UNREAD', None
-    evidence('04-persistent-account-status-' + server, ui)
+    evidence('04-persistent-account-status-' + server, ui, timeout=max(0.1, timeout))
     if not authenticated_account_screen(ui):
         return 'UNREAD', ui
     status = account_status(ui)
@@ -871,31 +1150,29 @@ def persistent_status_after_attempt(server):
 
 
 def find_confirm_target(root):
-    if verification_required(root):
+    if root is None or verification_required(root):
         return {}
+    parents = parent_nodes(root)
     matches = {}
     for node in root.iter():
-        label = node.get('text', '').strip() or node.get('content-desc', '').strip()
-        if label != '点击签到' or node.get('enabled', 'false') != 'true' or node.get('visible-to-user', 'false') != 'true':
+        if '点击签到' not in node_labels(node) or is_ad_content_node(node, parents):
             continue
-        bounds = node_bounds(node)
-        if not bounds:
-            continue
-        left, top, right, bottom = bounds
-        center_x, center_y = (left + right) // 2, (top + bottom) // 2
-        if right > left and bottom > top and center_x >= 360 and center_y <= 425:
-            matches[tuple(bounds)] = node
+        target = _actionable_semantic_node(
+            root, node, parents, role_markers=('checkin', 'signin', 'sign_in', 'confirm', 'submit')
+        )
+        if target is not None:
+            matches[node_bounds(target)] = target
     return matches
 
 
-def retry_decision_after_network_error(server, ui=None, image_path=None):
+def retry_decision_after_network_error(server, ui=None, image_path=None, timeout=CHECKIN_TARGET_WAIT_TIMEOUT):
     if IDENTITY_BLOCKED:
         print('RESULT=STOP_ACCOUNT_IDENTITY_BLOCKED_NO_ROUTE_RETRY', flush=True)
         return 1
-    if not network_io_error(ui, image_path):
+    if not network_io_error(ui, image_path, timeout=max(0.1, timeout)):
         return None
     print('NETWORK_IO_ERROR_DETECTED=YES', flush=True)
-    status, _ = persistent_status_after_attempt(server)
+    status, _ = persistent_status_after_attempt(server, timeout=max(0.0, timeout))
     if status == 'SIGNED_IN':
         print('RESULT=SIGNIN_SUCCESS_PERSISTENT', flush=True)
         return 0
@@ -908,8 +1185,8 @@ def retry_decision_after_network_error(server, ui=None, image_path=None):
 
 
 def attempt_on_server(server, initial_ui):
-    """Try one line once; return RETRY only for a detected network-I/O exception."""
-    global ENTRY_CLICK_ATTEMPTED, CONFIRM_CLICK_ATTEMPTED
+    """Try one line once, polling semantic controls within one 90-second deadline."""
+    global ENTRY_CLICK_ATTEMPTED, CONFIRM_CLICK_ATTEMPTED, SUMMARY_TODAY_STATUS
     if CHECKIN_MODE != 'checkin':
         print('RESULT=STOP_MODE_NOT_CHECKIN_NO_CLICK', flush=True)
         return 1
@@ -935,166 +1212,229 @@ def attempt_on_server(server, initial_ui):
         print('RESULT=STOP_DUPLICATE_LINE_BLOCKED', flush=True)
         return 1
 
-    # Mark the line before the first check-in entry tap. No code path can tap it again.
-    ATTEMPTED_SERVERS.add(server)
+    deadline = time.monotonic() + CHECKIN_TARGET_WAIT_TIMEOUT
+    seen_countdowns = set()
+    ui = initial_ui
+    entry_target = None
+
+    # Re-read until the account page exposes one exact, actionable semantic entry.
+    while time.monotonic() < deadline:
+        remaining = deadline - time.monotonic()
+        image_path = capture_private_screenshot(
+            '02-ad-overlay-scan-' + server, timeout=min(8, max(0.1, remaining))
+        )
+        overlay = inspect_ad_popup(ui, image_path, deadline=deadline)
+        if overlay != 'CLEAR':
+            if overlay == 'WAIT':
+                time.sleep(min(CHECKIN_POLL_INTERVAL, max(0.05, remaining)))
+            try:
+                ui = p.read_ui(timeout=max(0.1, min(APP_UI_COMMAND_TIMEOUT, deadline - time.monotonic())))
+            except Exception:
+                ui = None
+            continue
+        if block_on_other_email(ui) or not authenticated_account_screen(ui):
+            print('RESULT=STOP_EXPECTED_ACCOUNT_NOT_VERIFIED_NO_CLICK', flush=True)
+            return 1
+        status = account_status(ui)
+        if status == 'SIGNED_IN':
+            SUMMARY_TODAY_STATUS = 'SIGNED_IN'
+            print('PERSISTENT_STATUS=已签到', flush=True)
+            return 0
+        if status != 'AVAILABLE':
+            if network_io_error(ui, image_path, timeout=max(0.1, remaining)):
+                print('NETWORK_IO_ERROR_DETECTED=YES', flush=True)
+                return 'RETRY'
+            print('RESULT=STOP_INITIAL_STATUS_UNKNOWN_NO_CLICK', flush=True)
+            return 1
+        entries = find_today_signin_target(ui)
+        if len(entries) > 1:
+            print('RESULT=STOP_AMBIGUOUS_ENTRY_TARGET_NO_TAP', flush=True)
+            return 1
+        if len(entries) == 1:
+            expected_bounds = next(iter(entries.keys()))
+            try:
+                fresh_ui = p.read_ui(timeout=max(0.1, min(APP_UI_COMMAND_TIMEOUT, deadline - time.monotonic())))
+            except Exception:
+                ui = None
+                continue
+            fresh_remaining = max(0.1, deadline - time.monotonic())
+            fresh_image = capture_private_screenshot(
+                '02-before-entry-ad-scan-' + server, timeout=min(8, fresh_remaining)
+            )
+            fresh_overlay = inspect_ad_popup(fresh_ui, fresh_image, deadline=deadline)
+            if fresh_overlay != 'CLEAR':
+                ui = fresh_ui
+                continue
+            if block_on_other_email(fresh_ui) or not authenticated_account_screen(fresh_ui):
+                print('RESULT=STOP_EXPECTED_ACCOUNT_NOT_VERIFIED_NO_CLICK', flush=True)
+                return 1
+            if account_status(fresh_ui) != 'AVAILABLE':
+                ui = fresh_ui
+                continue
+            fresh_entries = find_today_signin_target(fresh_ui)
+            if len(fresh_entries) > 1:
+                print('RESULT=STOP_AMBIGUOUS_ENTRY_TARGET_NO_TAP', flush=True)
+                return 1
+            if len(fresh_entries) != 1 or next(iter(fresh_entries.keys())) != expected_bounds:
+                ui = fresh_ui
+                continue
+            entry_target = next(iter(fresh_entries.values()))
+            ui = fresh_ui
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(CHECKIN_POLL_INTERVAL, remaining))
+        try:
+            ui = p.read_ui(timeout=max(0.1, min(APP_UI_COMMAND_TIMEOUT, deadline - time.monotonic())))
+        except Exception:
+            ui = None
+
+    if entry_target is None:
+        print('RESULT=STOP_TODAY_SIGNIN_TARGET_TIMEOUT_NO_CLICK', flush=True)
+        return 1
+
+    # Mark the line immediately before its one semantic entry tap.
     print('LINE_ATTEMPT_STARTED=' + server, flush=True)
     print('INITIAL_STATUS=今日签到', flush=True)
     clear_logcat()
-    button = p.node_by_id(initial_ui, 'txt_accelerate')
-    record_route_attempt(server)
+    if not record_route_attempt(server):
+        print('RESULT=STOP_ROUTE_ATTEMPT_LIMIT_NO_CLICK', flush=True)
+        return 1
+    ATTEMPTED_SERVERS.add(server)
     ENTRY_CLICK_ATTEMPTED = True
-    p.node_tap(button)
+    p.node_tap(entry_target)
     print('ENTRY_TAPPED_ONCE=' + server, flush=True)
     entry_time = time.monotonic()
-    seen_countdowns = set()
-    time.sleep(0.5)
-    ui = p.read_ui()
-    if block_on_other_email(ui):
-        print('RESULT=STOP_OTHER_EMAIL_VISIBLE_NO_FURTHER_TAPS', flush=True)
-        return 1
-    image_path = evidence('02-after-entry-' + server, ui)
-    record_countdown(ui, entry_time, seen_countdowns)
-    if success(ui):
-        final = persistent_status_after_attempt(server)[0]
-        if final == 'SIGNED_IN':
-            print('RESULT=SIGNIN_SUCCESS_PERSISTENT', flush=True)
-            return 0
-        print('RESULT=STOP_SUCCESS_TOAST_NOT_PERSISTENT', flush=True)
-        return 1
-    decision = retry_decision_after_network_error(server, ui, image_path)
-    if decision is not None:
-        return decision
+    evidence('02-after-entry-' + server, ui, timeout=max(0.1, min(8, deadline - time.monotonic())))
 
-    # Wait at least the full known ad countdown window; never interact with ad content.
-    countdown_deadline = entry_time + 8
-    while time.monotonic() < countdown_deadline:
-        time.sleep(min(1.0, max(0.05, countdown_deadline - time.monotonic())))
-        ui = p.read_ui()
-        if block_on_other_email(ui):
-            print('RESULT=STOP_OTHER_EMAIL_VISIBLE_NO_FURTHER_TAPS', flush=True)
-            return 1
-        record_countdown(ui, entry_time, seen_countdowns)
-        if success(ui):
-            status = persistent_status_after_attempt(server)[0]
-            if status == 'SIGNED_IN':
-                print('RESULT=SIGNIN_SUCCESS_PERSISTENT', flush=True)
-                return 0
-            print('RESULT=STOP_SUCCESS_TOAST_NOT_PERSISTENT', flush=True)
-            return 1
-        decision = retry_decision_after_network_error(server, ui)
-        if decision is not None:
-            return decision
-
-    unique = {}
-    for _ in range(45):
-        if block_on_other_email(ui):
-            print('RESULT=STOP_OTHER_EMAIL_VISIBLE_NO_FURTHER_TAPS', flush=True)
-            return 1
-        record_countdown(ui, entry_time, seen_countdowns)
-        if success(ui):
-            status = persistent_status_after_attempt(server)[0]
-            if status == 'SIGNED_IN':
-                print('RESULT=SIGNIN_SUCCESS_PERSISTENT', flush=True)
-                return 0
-            print('RESULT=STOP_SUCCESS_TOAST_NOT_PERSISTENT', flush=True)
-            return 1
-        decision = retry_decision_after_network_error(server, ui)
-        if decision is not None:
-            return decision
-        if countdown_values(ui):
-            time.sleep(1)
-            ui = p.read_ui()
-            if block_on_other_email(ui):
-                print('RESULT=STOP_OTHER_EMAIL_VISIBLE_NO_FURTHER_TAPS', flush=True)
-                return 1
+    network_error_seen = False
+    while time.monotonic() < deadline:
+        remaining = deadline - time.monotonic()
+        try:
+            ui = p.read_ui(timeout=max(0.1, min(APP_UI_COMMAND_TIMEOUT, remaining)))
+        except Exception:
+            ui = None
+        image_path = capture_private_screenshot(
+            '03-ad-overlay-scan-' + server, timeout=min(8, max(0.1, remaining))
+        )
+        overlay = inspect_ad_popup(ui, image_path, deadline=deadline)
+        if ui is not None:
             record_countdown(ui, entry_time, seen_countdowns)
+        if overlay != 'CLEAR':
+            if overlay == 'WAIT':
+                time.sleep(min(CHECKIN_POLL_INTERVAL, max(0.05, remaining)))
+            if ui is not None:
+                continue
+            decision = retry_decision_after_network_error(
+                server, None, image_path, timeout=max(0.0, deadline - time.monotonic())
+            )
+            if decision is not None:
+                return decision
             continue
-        unique = find_confirm_target(ui)
-        if len(unique) > 1:
-            evidence('03-final-' + server, ui)
-            print('RESULT=STOP_AMBIGUOUS_CONFIRM_TARGET_NO_CONFIRM_TAP', flush=True)
-            return 1
-        if len(unique) == 1:
-            break
-        time.sleep(1)
-        ui = p.read_ui()
+        if ui is None:
+            decision = retry_decision_after_network_error(
+                server, None, image_path, timeout=max(0.0, deadline - time.monotonic())
+            )
+            if decision is not None:
+                return decision
+            time.sleep(min(CHECKIN_POLL_INTERVAL, max(0.05, remaining)))
+            continue
         if block_on_other_email(ui):
             print('RESULT=STOP_OTHER_EMAIL_VISIBLE_NO_FURTHER_TAPS', flush=True)
             return 1
-
-    if len(unique) != 1:
-        image_path = evidence('03-final-' + server, ui)
-        decision = retry_decision_after_network_error(server, ui, image_path)
+        decision = retry_decision_after_network_error(
+            server, ui, image_path, timeout=max(0.0, deadline - time.monotonic())
+        )
         if decision is not None:
             return decision
-        print('RESULT=STOP_CONFIRM_TARGET_NOT_FOUND_NO_AD_CLICK', flush=True)
-        return 1
-
-    # Re-read before tapping and require the exact same unique control and no countdown.
-    evidence('02b-before-confirm-' + server, ui)
-    expected_bounds = next(iter(unique.keys()))
-    ui = p.read_ui()
-    if countdown_values(ui):
-        record_countdown(ui, entry_time, seen_countdowns)
-        print('RESULT=STOP_COUNTDOWN_REAPPEARED_NO_CONFIRM_TAP', flush=True)
-        return 1
-    if block_on_other_email(ui):
-        print('RESULT=STOP_OTHER_EMAIL_VISIBLE_NO_CONFIRM_TAP', flush=True)
-        return 1
-    candidates = find_confirm_target(ui)
-    if len(candidates) != 1 or next(iter(candidates.keys())) != expected_bounds:
-        print('RESULT=STOP_CONFIRM_TARGET_CHANGED_NO_CONFIRM_TAP', flush=True)
-        return 1
-    if not AUTHENTICATED or not INITIAL_STATUS_AVAILABLE:
-        print('RESULT=STOP_ACCOUNT_OR_INITIAL_STATUS_NOT_VERIFIED_NO_CONFIRM_TAP', flush=True)
-        return 1
-    print('COUNTDOWN_WAITED_CONFIRM_TARGET=EXACT_TOP_RIGHT', flush=True)
-    CONFIRM_CLICK_ATTEMPTED = True
-    p.node_tap(next(iter(candidates.values())))
-    confirm_time = time.monotonic()
-    print('CONFIRM_TAPPED_ONCE=' + server, flush=True)
-
-    time.sleep(max(0.0, 0.4 - (time.monotonic() - confirm_time)))
-    ui = p.read_ui()
-    image_path = evidence('03-immediate-after-confirm-' + server, ui)
-    error_seen = network_io_error(ui, image_path)
-    if error_seen:
-        print('NETWORK_IO_ERROR_DETECTED=YES', flush=True)
-    if success(ui):
-        print('IMMEDIATE_SUCCESS_TEXT=YES', flush=True)
-    else:
-        print('IMMEDIATE_SUCCESS_TEXT=NO', flush=True)
-
-    # Observe the toast window briefly, checking UI, logcat, and private screenshot OCR.
-    for index in range(4):
-        if time.monotonic() - confirm_time >= 2.8:
-            break
-        time.sleep(0.45)
-        ui = p.read_ui()
-        screenshot_path = None
-        if index in (1, 3):
-            screenshot_path = evidence('03b-toast-window-' + server, ui)
-        if network_io_error(ui, screenshot_path):
-            error_seen = True
-            print('NETWORK_IO_ERROR_DETECTED=YES', flush=True)
         if success(ui):
-            print('TOAST_WINDOW_SUCCESS_TEXT=YES', flush=True)
+            status, _ = persistent_status_after_attempt(
+                server, timeout=max(0.0, deadline - time.monotonic())
+            )
+            if status == 'SIGNED_IN':
+                print('RESULT=SIGNIN_SUCCESS_PERSISTENT', flush=True)
+                return 0
+            print('RESULT=STOP_SUCCESS_TOAST_NOT_PERSISTENT', flush=True)
+            return 1
 
-    # Always verify the persistent personal/account status before deciding whether to rotate.
-    status, _ = persistent_status_after_attempt(server)
-    if status == 'SIGNED_IN':
-        print('RESULT=SIGNIN_SUCCESS_PERSISTENT', flush=True)
-        return 0
-    if status == 'AVAILABLE' and error_seen:
-        print('NETWORK_IO_RETRY_NEXT_DISTINCT_LINE=' + server, flush=True)
-        return 'RETRY'
-    if status == 'UNREAD':
-        print('RESULT=STOP_PERSISTENT_STATUS_UNREAD', flush=True)
-        return 1
-    if status == 'AVAILABLE':
-        print('RESULT=STOP_UNCONFIRMED_AFTER_SINGLE_CONFIRM_TAP', flush=True)
-        return 1
-    print('RESULT=STOP_PERSISTENT_STATUS_UNKNOWN', flush=True)
+        confirm_targets = find_confirm_target(ui)
+        if len(confirm_targets) > 1:
+            evidence('03-final-' + server, ui)
+            print('RESULT=STOP_AMBIGUOUS_CONFIRM_TARGET_NO_TAP', flush=True)
+            return 1
+        if len(confirm_targets) == 1:
+            expected_bounds = next(iter(confirm_targets.keys()))
+            try:
+                fresh_ui = p.read_ui(timeout=max(0.1, min(APP_UI_COMMAND_TIMEOUT, deadline - time.monotonic())))
+            except Exception:
+                continue
+            fresh_remaining = max(0.1, deadline - time.monotonic())
+            fresh_image = capture_private_screenshot(
+                '03-before-confirm-ad-scan-' + server, timeout=min(8, fresh_remaining)
+            )
+            fresh_overlay = inspect_ad_popup(fresh_ui, fresh_image, deadline=deadline)
+            if fresh_overlay != 'CLEAR':
+                if fresh_overlay == 'WAIT':
+                    time.sleep(min(CHECKIN_POLL_INTERVAL, max(0.05, deadline - time.monotonic())))
+                continue
+            if block_on_other_email(fresh_ui):
+                print('RESULT=STOP_OTHER_EMAIL_VISIBLE_NO_CONFIRM_TAP', flush=True)
+                return 1
+            if countdown_values(fresh_ui):
+                record_countdown(fresh_ui, entry_time, seen_countdowns)
+                continue
+            candidates = find_confirm_target(fresh_ui)
+            if len(candidates) > 1:
+                print('RESULT=STOP_AMBIGUOUS_CONFIRM_TARGET_NO_TAP', flush=True)
+                return 1
+            if len(candidates) != 1 or next(iter(candidates.keys())) != expected_bounds:
+                continue
+            if not AUTHENTICATED or not INITIAL_STATUS_AVAILABLE:
+                print('RESULT=STOP_ACCOUNT_OR_INITIAL_STATUS_NOT_VERIFIED_NO_CONFIRM_TAP', flush=True)
+                return 1
+            CONFIRM_CLICK_ATTEMPTED = True
+            p.node_tap(next(iter(candidates.values())))
+            print('CONFIRM_TAPPED_ONCE=' + server, flush=True)
+            try:
+                after_confirm_ui = p.read_ui(timeout=max(0.1, min(
+                    APP_UI_COMMAND_TIMEOUT, deadline - time.monotonic()
+                )))
+            except Exception:
+                after_confirm_ui = None
+            after_confirm_image = capture_private_screenshot(
+                '04-after-confirm-ad-scan-' + server,
+                timeout=min(8, max(0.1, deadline - time.monotonic())),
+            )
+            after_confirm_overlay = inspect_ad_popup(
+                after_confirm_ui, after_confirm_image, deadline=deadline
+            )
+            if after_confirm_overlay == 'CLEAR':
+                network_error_seen = network_io_error(
+                    after_confirm_ui, after_confirm_image,
+                    timeout=max(0.1, deadline - time.monotonic()),
+                )
+            status, _ = persistent_status_after_attempt(
+                server, timeout=max(0.0, deadline - time.monotonic())
+            )
+            if status == 'SIGNED_IN':
+                print('RESULT=SIGNIN_SUCCESS_PERSISTENT', flush=True)
+                return 0
+            if network_error_seen and status in ('AVAILABLE', 'UNREAD'):
+                print('NETWORK_IO_RETRY_NEXT_DISTINCT_LINE=' + server, flush=True)
+                return 'RETRY'
+            if status == 'AVAILABLE':
+                print('RESULT=STOP_UNCONFIRMED_AFTER_SINGLE_CONFIRM_TAP', flush=True)
+            else:
+                print('RESULT=STOP_PERSISTENT_STATUS_UNREAD', flush=True)
+            return 1
+
+        time.sleep(min(CHECKIN_POLL_INTERVAL, max(0.05, remaining)))
+
+    if network_error_seen:
+        print('RESULT=STOP_NETWORK_IO_STATUS_NOT_CONFIRMED', flush=True)
+    else:
+        print('RESULT=STOP_TARGET_WAIT_TIMEOUT_NO_AD_CLICK', flush=True)
     return 1
 
 

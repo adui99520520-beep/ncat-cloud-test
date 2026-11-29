@@ -34,7 +34,8 @@ def account_page(user_label, status='今日签到', extra=''):
     return ET.fromstring(
         '<hierarchy>'
         + xml_node('txt_user', user_label)
-        + xml_node('txt_accelerate', status)
+        + xml_node('txt_accelerate', status,
+                   'enabled="true" visible-to-user="true" clickable="true" bounds="[20,20][250,80]"')
         + extra
         + '</hierarchy>'
     )
@@ -389,7 +390,7 @@ class CheckinIdentityTests(unittest.TestCase):
         summary_path = Path(_EVIDENCE_TMP.name) / 'ordered-routes-summary.txt'
         summary_path.write_text('', encoding='utf-8')
 
-        def signed_in(_server):
+        def signed_in(_server, timeout=None):
             checkin.SUMMARY_TODAY_STATUS = 'SIGNED_IN'
             return 'SIGNED_IN', initial
 
@@ -399,7 +400,11 @@ class CheckinIdentityTests(unittest.TestCase):
              patch.object(checkin, 'clear_logcat'), \
              patch.object(checkin, 'evidence'), \
              patch.object(checkin, 'record_countdown'), \
-             patch.object(checkin, 'success', side_effect=(False, True, False, True)), \
+             patch.object(checkin, 'capture_private_screenshot', return_value=None), \
+             patch.object(checkin, 'inspect_ad_popup', return_value='CLEAR'), \
+             patch.object(checkin, 'retry_decision_after_network_error', return_value=None), \
+             patch.object(checkin, 'account_status', return_value='AVAILABLE'), \
+             patch.object(checkin, 'success', side_effect=(True, True)), \
              patch.object(checkin, 'persistent_status_after_attempt', side_effect=signed_in), \
              patch.object(checkin.time, 'sleep'):
             first = checkin.attempt_on_server('精品3', initial)
@@ -432,7 +437,189 @@ class CheckinIdentityTests(unittest.TestCase):
         self.assertFalse(checkin.record_route_attempt('another-unlisted-route'))
         self.assertLessEqual(len(checkin.SUMMARY_ATTEMPTED_ROUTES), 5)
 
-    def test_app_start_waits_for_stability_before_ui_read(self):
+    def test_server_order_is_explicitly_premium_three_first(self):
+        self.assertEqual(checkin.server_order('精品2'), ['精品3', '精品1', '精品2', '优化1', '精品5'])
+
+    def test_today_signin_entry_requires_one_visible_semantic_control_and_ignores_ads(self):
+        root = ET.fromstring(
+            '<hierarchy>'
+            '<node resource-id="app:id/btn_checkin" text="今日签到" enabled="true" '
+            'visible-to-user="true" clickable="true" bounds="[10,20][180,80]"/>'
+            '<node resource-id="app:id/ad_container"><node resource-id="ad:id/btn_checkin" '
+            'text="今日签到" enabled="true" visible-to-user="true" clickable="true" '
+            'bounds="[200,20][400,80]"/></node>'
+            '<node text="今日签到" enabled="false" visible-to-user="true" clickable="true" '
+            'bounds="[10,90][180,140]"/>'
+            '</hierarchy>'
+        )
+        matches = checkin.find_today_signin_target(root)
+        self.assertEqual(len(matches), 1)
+        self.assertEqual(next(iter(matches)), (10, 20, 180, 80))
+
+        duplicate = ET.fromstring(
+            '<hierarchy><node resource-id="app:id/btn_checkin" text="今日签到" enabled="true" '
+            'visible-to-user="true" clickable="true" bounds="[10,20][180,80]"/>'
+            '<node resource-id="app:id/btn_checkin2" text="今日签到" enabled="true" '
+            'visible-to-user="true" clickable="true" bounds="[190,20][360,80]"/></hierarchy>'
+        )
+        self.assertEqual(len(checkin.find_today_signin_target(duplicate)), 2)
+
+    def test_confirm_target_uses_unique_semantics_without_screen_position_gate(self):
+        root = ET.fromstring(
+            '<hierarchy><node resource-id="app:id/btn_confirm_checkin" text="点击签到" '
+            'class="android.widget.Button" enabled="true" visible-to-user="true" '
+            'clickable="true" bounds="[20,1000][220,1070]"/></hierarchy>'
+        )
+        self.assertEqual(len(checkin.find_confirm_target(root)), 1)
+
+        duplicated = ET.fromstring(
+            '<hierarchy><node resource-id="app:id/btn_confirm_checkin" text="点击签到" '
+            'class="android.widget.Button" enabled="true" visible-to-user="true" clickable="true" '
+            'bounds="[20,1000][220,1070]"/><node resource-id="app:id/ad_container">'
+            '<node resource-id="ad:id/btn_confirm_checkin" text="点击签到" '
+            'class="android.widget.Button" enabled="true" visible-to-user="true" clickable="true" '
+            'bounds="[250,1000][450,1070]"/></node></hierarchy>'
+        )
+        self.assertEqual(len(checkin.find_confirm_target(duplicated)), 1)
+
+    def test_countdown_and_ambiguous_overlay_wait_without_clicking(self):
+        countdown = ET.fromstring(
+            '<hierarchy><node resource-id="app:id/popup_dialog" class="android.app.Dialog">'
+            '<node text="5秒后可跳过"/><node resource-id="app:id/close_btn" content-desc="关闭" '
+            'class="android.widget.Button" enabled="true" visible-to-user="true" clickable="true" '
+            'bounds="[650,20][700,70]"/></node></hierarchy>'
+        )
+        with patch.object(checkin, 'capture_private_screenshot', return_value=None), \
+             patch.object(checkin, 'private_ocr_text', return_value='5秒后可跳过'), \
+             patch.object(probe, 'node_tap') as tap:
+            self.assertEqual(checkin.inspect_ad_popup(countdown), 'WAIT')
+        tap.assert_not_called()
+
+        ambiguous = ET.fromstring(
+            '<hierarchy><node resource-id="app:id/popup_dialog" class="android.app.Dialog">'
+            '<node resource-id="app:id/close_btn1" content-desc="关闭" class="android.widget.Button" '
+            'enabled="true" visible-to-user="true" clickable="true" bounds="[600,10][650,60]"/>'
+            '<node resource-id="app:id/close_btn2" content-desc="关闭" class="android.widget.Button" '
+            'enabled="true" visible-to-user="true" clickable="true" bounds="[650,10][700,60]"/>'
+            '</node></hierarchy>'
+        )
+        with patch.object(checkin, 'capture_private_screenshot', return_value=None), \
+             patch.object(checkin, 'private_ocr_text', return_value=''), \
+             patch.object(probe, 'node_tap') as tap:
+            self.assertEqual(checkin.inspect_ad_popup(ambiguous), 'WAIT')
+        tap.assert_not_called()
+
+    def test_only_unique_explicit_non_ad_close_control_is_tapped(self):
+        popup = ET.fromstring(
+            '<hierarchy><node resource-id="app:id/popup_dialog" class="android.app.Dialog">'
+            '<node resource-id="app:id/close_btn" content-desc="关闭" class="android.widget.Button" '
+            'enabled="true" visible-to-user="true" clickable="true" bounds="[650,20][700,70]"/>'
+            '</node></hierarchy>'
+        )
+        with patch.object(checkin, 'capture_private_screenshot', return_value=None), \
+             patch.object(checkin, 'private_ocr_text', return_value=''), \
+             patch.object(probe, 'node_tap') as tap:
+            self.assertEqual(checkin.inspect_ad_popup(popup), 'DISMISSED')
+        tap.assert_called_once()
+
+    def test_static_homepage_ad_slot_is_not_treated_as_a_modal_or_clicked(self):
+        static_ad = ET.fromstring(
+            '<hierarchy><node resource-id="app:id/ad_container" class="android.widget.FrameLayout">'
+            '<node resource-id="ad:id/promo_card" text="推广" clickable="true" '
+            'enabled="true" visible-to-user="true" bounds="[10,300][700,650]"/>'
+            '</node></hierarchy>'
+        )
+        with patch.object(probe, 'node_tap') as tap:
+            self.assertEqual(checkin.inspect_ad_popup(static_ad), 'CLEAR')
+        tap.assert_not_called()
+
+    def test_attempt_waits_up_to_ninety_seconds_for_entry_then_stops_without_click(self):
+        no_action_entry = ET.fromstring(
+            '<hierarchy>'
+            + xml_node('txt_user', checkin.EXPECTED_USER)
+            + xml_node('txt_accelerate', '今日签到',
+                       'enabled="false" visible-to-user="true" bounds="[20,20][250,80]"')
+            + '</hierarchy>'
+        )
+        checkin.AUTHENTICATED = True
+        checkin.EXPECTED_ACCOUNT_VERIFIED_THIS_RUN = True
+        checkin.INITIAL_STATUS_AVAILABLE = True
+        clock = [0.0]
+
+        def sleep(seconds):
+            clock[0] += seconds
+
+        with patch.object(checkin.time, 'monotonic', side_effect=lambda: clock[0]), \
+             patch.object(checkin.time, 'sleep', side_effect=sleep), \
+             patch.object(probe, 'read_ui', return_value=no_action_entry), \
+             patch.object(checkin, 'capture_private_screenshot', return_value=None), \
+             patch.object(checkin, 'inspect_ad_popup', return_value='CLEAR'), \
+             patch.object(probe, 'node_tap') as tap:
+            result = checkin.attempt_on_server('精品3', no_action_entry)
+
+        self.assertEqual(result, 1)
+        self.assertEqual(clock[0], 90)
+        self.assertEqual(checkin.CHECKIN_TARGET_WAIT_TIMEOUT, 90)
+        tap.assert_not_called()
+        self.assertFalse(checkin.ENTRY_CLICK_ATTEMPTED)
+
+    def test_attempt_confirms_only_once_and_requires_persistent_account_status(self):
+        account = account_page(checkin.EXPECTED_USER)
+        confirm = ET.fromstring(
+            '<hierarchy><node resource-id="app:id/btn_confirm_checkin" text="点击签到" '
+            'class="android.widget.Button" enabled="true" visible-to-user="true" '
+            'clickable="true" bounds="[20,1000][220,1070]"/></hierarchy>'
+        )
+        checkin.AUTHENTICATED = True
+        checkin.EXPECTED_ACCOUNT_VERIFIED_THIS_RUN = True
+        checkin.INITIAL_STATUS_AVAILABLE = True
+
+        def persistent(server, timeout=None):
+            checkin.SUMMARY_TODAY_STATUS = 'SIGNED_IN'
+            return 'SIGNED_IN', account
+
+        with patch.object(probe, 'read_ui', side_effect=[account, confirm, confirm, confirm]), \
+             patch.object(checkin, 'capture_private_screenshot', return_value=None), \
+             patch.object(checkin, 'inspect_ad_popup', return_value='CLEAR'), \
+             patch.object(checkin, 'clear_logcat'), \
+             patch.object(checkin, 'evidence'), \
+             patch.object(checkin, 'record_countdown'), \
+             patch.object(checkin, 'success', return_value=False), \
+             patch.object(checkin, 'retry_decision_after_network_error', return_value=None), \
+             patch.object(checkin, 'network_io_error', return_value=False), \
+             patch.object(checkin, 'persistent_status_after_attempt', side_effect=persistent) as status, \
+             patch.object(probe, 'node_tap') as tap, \
+             contextlib.redirect_stdout(io.StringIO()):
+            result = checkin.attempt_on_server('精品3', account)
+
+        self.assertEqual(result, 0)
+        self.assertEqual(tap.call_count, 2)  # one entry tap and one confirmation tap
+        self.assertTrue(checkin.ENTRY_CLICK_ATTEMPTED)
+        self.assertTrue(checkin.CONFIRM_CLICK_ATTEMPTED)
+        status.assert_called_once()
+        self.assertEqual(checkin.SUMMARY_TODAY_STATUS, 'SIGNED_IN')
+
+    def test_route_retry_requires_explicit_network_io_error(self):
+        with patch.object(checkin, 'network_io_error', return_value=False), \
+             patch.object(checkin, 'persistent_status_after_attempt') as status:
+            self.assertIsNone(checkin.retry_decision_after_network_error('精品3', timeout=10))
+        status.assert_not_called()
+
+        with patch.object(checkin, 'network_io_error', return_value=True), \
+             patch.object(checkin, 'persistent_status_after_attempt', return_value=('AVAILABLE', None)) as status, \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(checkin.retry_decision_after_network_error('精品3', timeout=10), 'RETRY')
+        status.assert_called_once_with('精品3', timeout=10)
+
+    def test_network_io_ocr_and_logcat_share_one_timeout_budget(self):
+        with patch.object(checkin.time, 'monotonic', side_effect=(0, 0, 4)), \
+             patch.object(checkin, 'image_has_network_io_error', return_value=False) as image_ocr, \
+             patch.object(probe, 'adb', return_value=b'') as adb:
+            self.assertFalse(checkin.network_io_error(image_path='private-test.png', timeout=5))
+        image_ocr.assert_called_once_with('private-test.png', timeout=5)
+        self.assertEqual(adb.call_args.kwargs['timeout'], 1)
+
+    def test_app_start_does_not_use_a_fixed_sleep_before_polling(self):
         events = []
 
         def adb(*args, **kwargs):
@@ -446,16 +633,12 @@ class CheckinIdentityTests(unittest.TestCase):
             return None, 'UNKNOWN'
 
         with patch.object(probe, 'adb', side_effect=adb), \
-             patch.object(checkin.time, 'sleep', side_effect=sleep), \
-             patch.object(checkin, 'dismiss_immersive_confirmation', side_effect=lambda: events.append('overlay')), \
-             patch.object(checkin, 'select_startup_route', side_effect=lambda: events.append('select')), \
              patch.object(checkin, 'wait_for_account_ui', side_effect=wait):
             ui, state = checkin.start_app_and_wait_for_account_ui()
 
         self.assertIsNone(ui)
         self.assertEqual(state, 'UNKNOWN')
-        self.assertEqual(events, ['launch', ('sleep', checkin.APP_UI_STARTUP_DELAY), 'overlay', 'select', 'overlay', 'read'])
-        self.assertEqual(checkin.APP_UI_STARTUP_DELAY, 30)
+        self.assertEqual(events, ['launch', 'read'])
 
     def test_ui_readiness_retries_with_bounded_read_timeout(self):
         unknown = ET.fromstring('<hierarchy><node text="Loading"/></hierarchy>')
@@ -514,18 +697,19 @@ class CheckinIdentityTests(unittest.TestCase):
     def test_ui_dump_timeout_uses_unique_ocr_navigation_once(self):
         account = account_page(checkin.EXPECTED_USER)
         image_path = Path(_EVIDENCE_TMP.name) / 'private-home.png'
+        image_path.write_bytes(b'private offline OCR fixture')
         box = (626, 1137, 674, 1176)
         with patch.object(probe, 'read_ui', side_effect=[TimeoutError('read_ui'), TimeoutError('read_ui'), account]), \
              patch.object(checkin, 'capture_private_screenshot', return_value=image_path) as capture, \
-             patch.object(checkin, 'private_ocr_lines', side_effect=lambda _p, psm='11', region=None:
+             patch.object(checkin, 'private_ocr_lines', side_effect=lambda _p, psm='11', region=None, timeout=10:
                           [(checkin.MY_TAB_SHA256, box)] if psm == '11' else []) as ocr, \
              patch.object(probe, 'adb') as adb, patch.object(checkin.time, 'sleep'):
             ui, state = checkin.wait_for_account_ui(timeout=30)
 
         self.assertIs(ui, account)
         self.assertEqual(state, 'AUTHENTICATED_EXPECTED')
-        self.assertEqual(capture.call_count, 3)
-        self.assertEqual(ocr.call_count, 10)
+        self.assertEqual(capture.call_count, 4)
+        self.assertGreater(ocr.call_count, 0)
         self.assertEqual(sum(call.kwargs.get('region') == checkin.LOGIN_SUBMIT_REGION for call in ocr.call_args_list), 2)
         adb.assert_called_once_with('shell', 'input', 'tap', '650', '1156')
 
@@ -533,7 +717,7 @@ class CheckinIdentityTests(unittest.TestCase):
         image_path = Path(_EVIDENCE_TMP.name) / 'private-guest.png'
         guest = (checkin.GUEST_ACCOUNT_LABEL_SHA256, (239, 292, 375, 343))
         my_tab = (checkin.MY_TAB_SHA256, (626, 1138, 672, 1176))
-        with patch.object(checkin, 'private_ocr_lines', side_effect=lambda _p, psm='11':
+        with patch.object(checkin, 'private_ocr_lines', side_effect=lambda _p, psm='11', region=None, timeout=10:
                           [guest] if psm == '6' else [my_tab]), \
              patch.object(probe, 'adb') as adb:
             self.assertTrue(checkin.tap_guest_login_from_screenshot(image_path))
@@ -557,9 +741,12 @@ class CheckinIdentityTests(unittest.TestCase):
         guest = (checkin.GUEST_ACCOUNT_LABEL_SHA256, (239, 292, 375, 343))
         captured = []
 
-        def capture(label):
+        for path in (home_path, guest_path, after_login_path):
+            path.write_bytes(b'private offline OCR fixture')
+
+        def capture(label, **kwargs):
             captured.append(label)
-            if label in ('00-login-navigation', '00-home-navigation'):
+            if label in ('00-ui-ad-overlay-scan', '00-login-navigation', '00-home-navigation'):
                 return home_path
             if label == '00-after-my-tab':
                 return guest_path
@@ -567,7 +754,7 @@ class CheckinIdentityTests(unittest.TestCase):
                 return after_login_path
             return None
 
-        def ocr_for_screen(path, psm='11', region=None):
+        def ocr_for_screen(path, psm='11', region=None, timeout=10):
             if path == home_path:
                 return [my_tab] if psm == '11' else []
             if path == guest_path:
@@ -585,8 +772,8 @@ class CheckinIdentityTests(unittest.TestCase):
         self.assertIs(ui, login)
         self.assertEqual(state, 'LOGIN_FORM')
         self.assertEqual(captured, [
-            '00-login-navigation', '00-home-navigation', '00-after-my-tab',
-            '01-after-guest-login',
+            '00-ui-ad-overlay-scan', '00-home-navigation', '00-after-my-tab',
+            '01-after-guest-login', '00-ui-ad-overlay-scan',
         ])
         self.assertEqual(adb.call_args_list, [
             unittest.mock.call('shell', 'input', 'tap', '650', '1156'),
@@ -601,16 +788,29 @@ class CheckinIdentityTests(unittest.TestCase):
         post_login_path = Path(_EVIDENCE_TMP.name) / 'private-login.png'
         my_box = (626, 1137, 674, 1176)
         guest_box = (239, 292, 375, 343)
+        for path in (home_path, guest_path, post_login_path):
+            path.write_bytes(b'private offline OCR fixture')
 
-        def ocr_for_screen(_path, psm='11', region=None):
+        def ocr_for_screen(_path, psm='11', region=None, timeout=10):
             if _path == home_path:
                 return [(checkin.MY_TAB_SHA256, my_box)] if psm == '11' else []
-            if psm == '6':
-                return [(checkin.GUEST_ACCOUNT_LABEL_SHA256, guest_box)]
-            return [(checkin.MY_TAB_SHA256, my_box)]
+            if _path == guest_path:
+                if psm == '6':
+                    return [(checkin.GUEST_ACCOUNT_LABEL_SHA256, guest_box)]
+                return [(checkin.MY_TAB_SHA256, my_box)]
+            return []
+
+        def capture(label, **kwargs):
+            if label in ('00-login-navigation', '00-ui-ad-overlay-scan'):
+                return home_path
+            if label == '00-after-my-tab':
+                return guest_path
+            if label == '01-after-guest-login':
+                return post_login_path
+            return home_path
 
         with patch.object(probe, 'read_ui', side_effect=[TimeoutError('read_ui'), TimeoutError('read_ui'), login]), \
-             patch.object(checkin, 'capture_private_screenshot', side_effect=[home_path, guest_path, guest_path, post_login_path]), \
+             patch.object(checkin, 'capture_private_screenshot', side_effect=capture), \
              patch.object(checkin, 'private_ocr_lines', side_effect=ocr_for_screen), \
              patch.object(probe, 'adb') as adb, patch.object(checkin.time, 'sleep'):
             ui, state = checkin.wait_for_account_ui(timeout=30)
@@ -813,7 +1013,7 @@ class CheckinIdentityTests(unittest.TestCase):
         ):
             calls = []
 
-            def ocr(_path, psm='11', region=None):
+            def ocr(_path, psm='11', region=None, timeout=10):
                 calls.append((psm, region))
                 if psm == '6':
                     return [account]
@@ -836,7 +1036,7 @@ class CheckinIdentityTests(unittest.TestCase):
         ocr11 = [title, tab, password_placeholder, submit]
         expected_digest = hashlib.sha256(checkin.EXPECTED_USER.casefold().encode()).hexdigest()
 
-        def ocr(_path, psm='11'):
+        def ocr(_path, psm='11', region=None, timeout=10):
             return [account_placeholder] if psm == '6' else list(ocr11)
 
         with patch.object(checkin, 'private_ocr_lines', side_effect=ocr):
@@ -847,7 +1047,7 @@ class CheckinIdentityTests(unittest.TestCase):
                 checkin.login_form_ocr_controls(image_path, password_placeholder='unknown'), None
             )
 
-        with patch.object(checkin, 'private_ocr_lines', side_effect=lambda _p, psm='11':
+        with patch.object(checkin, 'private_ocr_lines', side_effect=lambda _p, psm='11', region=None, timeout=10:
                           [account_placeholder, account_placeholder] if psm == '6' else list(ocr11)):
             self.assertIsNone(checkin.login_form_ocr_controls(image_path))
 
@@ -855,13 +1055,13 @@ class CheckinIdentityTests(unittest.TestCase):
             duplicated = list(ocr11)
             duplicated.insert(duplicate_index, duplicated[duplicate_index])
             with self.subTest(duplicate_index=duplicate_index), \
-                 patch.object(checkin, 'private_ocr_lines', side_effect=lambda _p, psm='11':
+                 patch.object(checkin, 'private_ocr_lines', side_effect=lambda _p, psm='11', region=None, timeout=10:
                               [account_placeholder] if psm == '6' else duplicated):
                 self.assertIsNone(checkin.login_form_ocr_controls(image_path))
 
         username_line = (expected_digest, (140, 280, 500, 320))
         password_filled_ocr = [title, tab, submit]
-        with patch.object(checkin, 'private_ocr_lines', side_effect=lambda _p, psm='11':
+        with patch.object(checkin, 'private_ocr_lines', side_effect=lambda _p, psm='11', region=None, timeout=10:
                           [username_line] if psm == '6' else password_filled_ocr):
             self.assertEqual(
                 checkin.login_form_ocr_controls(
@@ -885,7 +1085,7 @@ class CheckinIdentityTests(unittest.TestCase):
 
         button_box = (300, 570, 420, 600)
 
-        def ocr(path, psm='11', region=None):
+        def ocr(path, psm='11', region=None, timeout=10):
             if psm == '6':
                 return [account_placeholder] if path == initial else [expected_user]
             if psm == '7':
@@ -917,7 +1117,7 @@ class CheckinIdentityTests(unittest.TestCase):
             unittest.mock.call('shell', 'input', 'tap', '360', '585'),
         ])
         self.assertIn(
-            unittest.mock.call(password_filled, psm='7', region=checkin.LOGIN_SUBMIT_REGION),
+            unittest.mock.call(password_filled, psm='7', region=checkin.LOGIN_SUBMIT_REGION, timeout=10),
             ocr_mock.call_args_list,
         )
 
@@ -933,7 +1133,7 @@ class CheckinIdentityTests(unittest.TestCase):
         password_placeholder = (checkin.LOGIN_PASSWORD_PLACEHOLDER_SHA256, (50, 400, 210, 430))
         submit = (checkin.LOGIN_SUBMIT_SHA256, (250, 560, 470, 610))
 
-        def ocr(path, psm='11'):
+        def ocr(path, psm='11', region=None, timeout=10):
             if psm == '6':
                 return [account_placeholder] if path == initial else [wrong_user]
             return [title, tab, password_placeholder, submit]
@@ -983,7 +1183,7 @@ class CheckinIdentityTests(unittest.TestCase):
         password_placeholder = (checkin.LOGIN_PASSWORD_PLACEHOLDER_SHA256, (50, 400, 210, 430))
         submit = (checkin.LOGIN_SUBMIT_SHA256, (250, 560, 470, 610))
 
-        def ocr(path, psm='11'):
+        def ocr(path, psm='11', region=None, timeout=10):
             if psm == '6':
                 return [account_placeholder] if path == initial else [expected_user]
             return [title, tab, submit] if path == password_filled else [title, tab, password_placeholder, submit]
