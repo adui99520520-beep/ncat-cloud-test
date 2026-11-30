@@ -10,7 +10,9 @@ import subprocess
 import sys
 import time
 import xml.etree.ElementTree as ET
+from datetime import datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 BASE = Path(os.environ.get('EVIDENCE_DIR', 'checkin-evidence'))
 BASE.mkdir(parents=True, exist_ok=True)
@@ -108,7 +110,7 @@ def write_step_summary():
     summary_path = os.environ.get('GITHUB_STEP_SUMMARY', '')
     if not summary_path:
         return
-    mode = SUMMARY_MODE if SUMMARY_MODE in ('checkin', 'verify', 'invalid') else 'invalid'
+    mode = SUMMARY_MODE if SUMMARY_MODE in ('checkin', 'verify', 'verify_after_midnight', 'invalid') else 'invalid'
     identity = SUMMARY_IDENTITY_STATUS if SUMMARY_IDENTITY_STATUS in (
         'UNKNOWN', 'VERIFIED_EXPECTED', 'UNVERIFIED', 'OTHER_ACCOUNT'
     ) else 'UNKNOWN'
@@ -1599,6 +1601,20 @@ def login_expected_account_ocr(image_path):
     return ui, state
 
 
+def wait_for_local_date_change(start_date):
+    zone = ZoneInfo('Asia/Kuala_Lumpur')
+    target_date = start_date + timedelta(days=1)
+    print('WAITING_FOR_LOCAL_DATE_ADVANCE=YES', flush=True)
+    while True:
+        now = datetime.now(zone)
+        if now.date() >= target_date:
+            print('LOCAL_DATE_ADVANCED=YES', flush=True)
+            return
+        target = datetime.combine(target_date, datetime.min.time(), tzinfo=zone)
+        remaining = (target - now).total_seconds()
+        time.sleep(min(30.0, max(1.0, remaining)))
+
+
 def main():
     global USERNAME, PASSWORD, AUTHENTICATED, EXPECTED_ACCOUNT_VERIFIED_THIS_RUN
     global LOGIN_USERNAME_VERIFIED_THIS_RUN, INITIAL_STATUS_AVAILABLE, IDENTITY_BLOCKED
@@ -1618,8 +1634,9 @@ def main():
     ENTRY_CLICK_ATTEMPTED = False
     CONFIRM_CLICK_ATTEMPTED = False
     SUMMARY_RESULT_CODE = 'NOT_STARTED'
+    session_start_date = datetime.now(ZoneInfo('Asia/Kuala_Lumpur')).date()
     raw_mode = os.environ.get('CHECKIN_MODE', 'checkin')
-    if raw_mode not in ('checkin', 'verify'):
+    if raw_mode not in ('checkin', 'verify', 'verify_after_midnight'):
         CHECKIN_MODE = 'invalid'
         SUMMARY_MODE = 'invalid'
         SUMMARY_RESULT_CODE = 'STOP_INVALID_MODE'
@@ -1663,6 +1680,34 @@ def main():
     EXPECTED_ACCOUNT_VERIFIED_THIS_RUN = True
     SUMMARY_IDENTITY_STATUS = 'VERIFIED_EXPECTED'
 
+    if CHECKIN_MODE == 'verify_after_midnight':
+        wait_for_local_date_change(session_start_date)
+        try:
+            ui = p.read_ui(timeout=APP_UI_COMMAND_TIMEOUT)
+        except Exception:
+            ui = None
+        if ui is None:
+            SUMMARY_IDENTITY_STATUS = 'UNKNOWN'
+            SUMMARY_RESULT_CODE = 'STOP_APP_UI_UNKNOWN'
+            capture_private_screenshot('01-post-midnight-ui-unknown')
+            print('RESULT=STOP_POST_MIDNIGHT_UI_UNKNOWN_NO_CHECKIN', flush=True)
+            return 1
+        post_midnight_state = classify_account_ui(ui)
+        if post_midnight_state == 'VERIFICATION_REQUIRED' or verification_required(ui):
+            SUMMARY_IDENTITY_STATUS = 'VERIFICATION_REQUIRED'
+            SUMMARY_RESULT_CODE = 'STOP_VERIFICATION_REQUIRED'
+            capture_private_screenshot('01-post-midnight-verification-required', ui)
+            print('RESULT=STOP_VERIFICATION_REQUIRED_NO_CHECKIN', flush=True)
+            return 1
+        if not authenticated_account_screen(ui):
+            SUMMARY_IDENTITY_STATUS = identity_summary_code(post_midnight_state)
+            SUMMARY_RESULT_CODE = 'STOP_IDENTITY_UNVERIFIED'
+            capture_private_screenshot('01-post-midnight-identity-unknown', ui)
+            print('RESULT=STOP_POST_MIDNIGHT_IDENTITY_UNVERIFIED_NO_CHECKIN', flush=True)
+            return 1
+        SUMMARY_IDENTITY_STATUS = 'VERIFIED_EXPECTED'
+        evidence('01-post-midnight-verify', ui)
+
     # Only the exact expected bot identity reaches this first read-only status check.
     if CHECKIN_MODE == 'checkin':
         evidence('01-initial', ui)
@@ -1680,7 +1725,7 @@ def main():
         return 1
     print('INITIAL_STATUS=今日签到', flush=True)
     INITIAL_STATUS_AVAILABLE = True
-    if CHECKIN_MODE == 'verify':
+    if CHECKIN_MODE in ('verify', 'verify_after_midnight'):
         SUMMARY_RESULT_CODE = 'VERIFY_STATUS_AVAILABLE'
         print('RESULT=VERIFY_STATUS_AVAILABLE', flush=True)
         return 0
