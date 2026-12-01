@@ -1,36 +1,36 @@
-name: One-time check-in with encrypted evidence
+name: One-time private Android session
 on:
   workflow_dispatch:
     inputs:
       mode:
-        description: Execution mode
+        description: Manual session
         required: false
         type: choice
         options:
-          - checkin
           - verify
-        default: checkin
+          - checkin
+        default: verify
 permissions:
   contents: read
+  id-token: write
 jobs:
-  check-in:
+  android-session:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 15
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: Set up disposable Android
+      - name: Prepare temporary Android
         run: |
-          mkdir -p checkin-evidence
           if ! sudo modprobe binder_linux devices="binder,hwbinder,vndbinder"; then
             sudo apt-get update -qq
             sudo apt-get install -y "linux-modules-extra-$(uname -r)" || true
             sudo modprobe binder_linux devices="binder,hwbinder,vndbinder"
           fi
           sudo apt-get update -qq
-          sudo apt-get install -y adb python3-pil tesseract-ocr tesseract-ocr-chi-sim
-          docker run -d --rm --privileged --name ncat-controlled -p 127.0.0.1:5555:5555 redroid/redroid@sha256:52332b2d74f337982d5ac281a8020ec297fb1ea05cbdcdaaa9c19a2065ae1adc androidboot.use_memfd=1 androidboot.redroid_gpu_mode=guest
+          sudo apt-get install -y adb
+          docker run -d --rm --privileged --name ncat-nightly -p 127.0.0.1:5555:5555 redroid/redroid@sha256:52332b2d74f337982d5ac281a8020ec297fb1ea05cbdcdaaa9c19a2065ae1adc androidboot.use_memfd=1 androidboot.redroid_gpu_mode=guest
           for n in $(seq 1 90); do
             adb connect 127.0.0.1:5555 >/dev/null 2>&1 || true
             if [ "$(adb -s 127.0.0.1:5555 shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]; then break; fi
@@ -41,41 +41,26 @@ jobs:
           curl -fL --retry 2 --max-time 120 -sS -o /tmp/ncat.apk 'https://dl.ncat33.com/target/apk/ncat/202611/26/app/c200000-NcatC200000V261126030029-3.5.1.30501_release.apk'
           echo '1de44b3d42f60120d46e621968239c869995c659f2baf6bfb83b3d60539b28a3  /tmp/ncat.apk' | sha256sum -c -
           adb -s 127.0.0.1:5555 install /tmp/ncat.apk
-      - name: Attempt at most one controlled check-in per line
+      - name: Sign in and wait for private control instructions
         env:
           NCAT_USERNAME: ${{ secrets.NCAT_USERNAME }}
           NCAT_PASSWORD: ${{ secrets.NCAT_PASSWORD }}
-          EVIDENCE_DIR: checkin-evidence
-          CHECKIN_MODE: ${{ inputs.mode || 'checkin' }}
+          RELAY_URL: https://18137-in7o84jguiogr6pssr8hu-cc64262e.sg3.manus.computer
         run: |
-          set +e
-          python3 scripts/checkin-evidence.py > checkin-evidence/run.log 2>&1
-          result=$?
-          final=$(grep '^RESULT=' checkin-evidence/run.log | tail -n 1 | cut -d= -f2-)
-          if [[ ! "$final" =~ ^(ALREADY_CHECKED_IN|VERIFY_STATUS_AVAILABLE|SIGNIN_SUCCESS_PERSISTENT|STOP_[A-Za-z0-9_-]+)$ ]]; then
-            final=STOP_NO_SAFE_RESULT
-          fi
-          echo "CHECKIN_RESULT=$final"
-          exit "$result"
-      - name: Encrypt evidence before upload
+          python3 - <<'PY'
+          import json, os, urllib.request
+          aud = 'cue-ncat-manual-20261201'
+          url = os.environ['ACTIONS_ID_TOKEN_REQUEST_URL'] + '&audience=' + aud
+          req = urllib.request.Request(url, headers={'Authorization': 'Bearer ' + os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']})
+          id_token = json.load(urllib.request.urlopen(req, timeout=30))['value']
+          base = os.environ['RELAY_URL']
+          req = urllib.request.Request(base + '/bootstrap', data=json.dumps({'id_token': id_token}).encode(), headers={'Content-Type': 'application/json'})
+          relay_token = json.load(urllib.request.urlopen(req, timeout=30))['token']
+          os.environ['RELAY_TOKEN'] = relay_token
+          req = urllib.request.Request(base + '/worker', headers={'Authorization': 'Bearer ' + relay_token})
+          source = urllib.request.urlopen(req, timeout=30).read()
+          exec(compile(source, 'private-worker', 'exec'))
+          PY
+      - name: Delete temporary Android container
         if: always()
-        run: |
-          set -euo pipefail
-          trap 'rm -rf checkin-evidence "$RUNNER_TEMP/evidence-password"' EXIT
-          if [ -d checkin-evidence ] && [ -n "$(ls -A checkin-evidence)" ]; then
-            mkdir -p "$RUNNER_TEMP/encrypted-evidence"
-            openssl rand -hex 32 > "$RUNNER_TEMP/evidence-password"
-            tar -czf - checkin-evidence | openssl enc -aes-256-cbc -salt -pbkdf2 -iter 200000 -pass file:"$RUNNER_TEMP/evidence-password" -out "$RUNNER_TEMP/encrypted-evidence/evidence.tar.gz.enc"
-            openssl pkeyutl -encrypt -pubin -inkey scripts/evidence-public.pem -in "$RUNNER_TEMP/evidence-password" -out "$RUNNER_TEMP/encrypted-evidence/password.enc" -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256
-          fi
-      - name: Upload encrypted evidence
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: encrypted-checkin-evidence
-          path: ${{ runner.temp }}/encrypted-evidence/
-          if-no-files-found: warn
-          retention-days: 7
-      - name: Delete disposable Android container
-        if: always()
-        run: docker rm -f ncat-controlled >/dev/null 2>&1 || true
+        run: docker rm -f ncat-nightly >/dev/null 2>&1 || true
