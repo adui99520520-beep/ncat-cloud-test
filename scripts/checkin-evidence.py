@@ -29,6 +29,7 @@ APP_UI_POLL_INTERVAL = 2
 APP_UI_COMMAND_TIMEOUT = 12
 CHECKIN_TARGET_WAIT_TIMEOUT = 90
 CHECKIN_POLL_INTERVAL = 1.0
+CHECKIN_POST_CONFIRM_OBSERVE_SECONDS = 4.0
 OVERLAY_OCR_TIMEOUT = 3
 AD_TEXT_MARKERS = ('广告', '推广', '赞助', 'sponsored', 'advertisement')
 POPUP_CONTAINER_MARKERS = ('dialog', 'popup', 'modal', 'overlay')
@@ -90,6 +91,7 @@ SUMMARY_RESULT_CODES = frozenset((
     'STOP_IDENTITY_UNVERIFIED', 'STOP_VERIFICATION_REQUIRED', 'STOP_APP_UI_UNKNOWN', 'STOP_STATUS_UNKNOWN',
     'ALREADY_CHECKED_IN', 'VERIFY_STATUS_AVAILABLE', 'CHECKIN_IN_PROGRESS',
     'CHECKIN_COMPLETE', 'CHECKIN_STOP', 'STOP_ERROR', 'STOP_NETWORK_IO_EXHAUSTED',
+    'STOP_CHECKIN_PAGE_STATUS_UNCONFIRMED',
 ))
 
 
@@ -1013,8 +1015,8 @@ def open_settings_from_account():
         if block_on_other_email(settings):
             print('ACCOUNT_IDENTITY=STOP_OTHER_EMAIL_VISIBLE', flush=True)
             return None
-        line = p.node_by_id(settings, 'txt_line')
-        if line.get('text', '').strip() not in ALLOWED_SERVERS:
+        line_selectors = p.nodes_by_id(settings, 'txt_line')
+        if len(line_selectors) != 1 or not node_bounds(line_selectors[0]):
             return None
         return settings
     except Exception:
@@ -1030,98 +1032,93 @@ def go_back_to_account():
     return read_authenticated_account_screen()
 
 
-def server_order(current):
-    if current not in ALLOWED_SERVERS:
-        return []
+def server_order():
     return list(PREFERRED_SERVERS)
 
 
 def switch_server(target):
-    """Select one exact supported server and verify the app reflects that choice."""
+    """Select one exact supported server without reading the previously selected line."""
     if CHECKIN_MODE != 'checkin':
         print('LINE_SWITCH=STOP_MODE_NOT_CHECKIN', flush=True)
+        return 'STOP', None
+    if target not in ALLOWED_SERVERS:
+        print('LINE_SWITCH=STOP_UNSUPPORTED_LINE', flush=True)
         return 'STOP', None
     settings = open_settings_from_account()
     if settings is None:
         print('LINE_SWITCH=STOP_SETTINGS_NOT_VERIFIED', flush=True)
         return 'STOP', None
+    line_selectors = p.nodes_by_id(settings, 'txt_line')
+    if len(line_selectors) != 1 or not node_bounds(line_selectors[0]):
+        print('LINE_SWITCH=STOP_LINE_SELECTOR_NOT_UNIQUE', flush=True)
+        return 'STOP', None
+    clear_logcat()
+    p.node_tap(line_selectors[0])
+    time.sleep(1)
     try:
-        current = p.node_by_id(settings, 'txt_line').get('text', '').strip()
+        picker = p.read_ui()
     except Exception:
-        print('LINE_SWITCH=STOP_CURRENT_LINE_UNKNOWN', flush=True)
+        print('LINE_SWITCH=STOP_PICKER_NOT_READABLE', flush=True)
         return 'STOP', None
-    if current not in ALLOWED_SERVERS or target not in ALLOWED_SERVERS:
-        print('LINE_SWITCH=STOP_UNSUPPORTED_LINE', flush=True)
+    if block_on_other_email(picker):
+        print('ACCOUNT_IDENTITY=STOP_OTHER_EMAIL_VISIBLE', flush=True)
         return 'STOP', None
-    if current != target:
-        if not tap_unique_text(settings, current):
-            print('LINE_SWITCH=STOP_PICKER_ENTRY_NOT_UNIQUE', flush=True)
-            return 'STOP', None
-        time.sleep(1)
+    if '选择应用服务器' not in texts(picker):
+        image_path = capture_private_screenshot('server-picker-' + target, timeout=8)
+        error = network_io_error(picker, image_path)
+        print('LINE_SWITCH=' + ('NETWORK_IO' if error else 'STOP_PICKER_NOT_VERIFIED'), flush=True)
         try:
-            picker = p.read_ui()
+            p.adb('shell', 'input', 'keyevent', '4')
+            time.sleep(1)
         except Exception:
-            print('LINE_SWITCH=STOP_PICKER_NOT_READABLE', flush=True)
-            return 'STOP', None
-        if block_on_other_email(picker):
-            print('ACCOUNT_IDENTITY=STOP_OTHER_EMAIL_VISIBLE', flush=True)
-            return 'STOP', None
-        if '选择应用服务器' not in texts(picker):
-            error = network_io_error(picker)
-            print('LINE_SWITCH=' + ('NETWORK_IO' if error else 'STOP_PICKER_NOT_VERIFIED'), flush=True)
-            try:
-                p.adb('shell', 'input', 'keyevent', '4')
-                time.sleep(1)
-            except Exception:
-                pass
-            return ('NETWORK_IO' if error else 'STOP'), None
-        options = exact_text_nodes(picker, target)
-        if len(options) != 1:
-            # 精品5 is at the bottom edge on the known 720x1280 build. Scroll
-            # only inside the server list, then re-read and require one exact row.
-            try:
-                p.adb('shell', 'input', 'swipe', '360', '1110', '360', '720', '450')
-                time.sleep(0.5)
-                picker = p.read_ui()
-                if block_on_other_email(picker):
-                    print('ACCOUNT_IDENTITY=STOP_OTHER_EMAIL_VISIBLE', flush=True)
-                    return 'STOP', None
-                options = exact_text_nodes(picker, target)
-            except Exception:
-                options = []
-        if len(options) != 1:
-            print('LINE_SWITCH=STOP_TARGET_NOT_UNIQUE', flush=True)
-            try:
-                p.adb('shell', 'input', 'keyevent', '4')
-                time.sleep(1)
-            except Exception:
-                pass
-            return 'STOP', None
-        bounds = node_bounds(options[0])
-        if not bounds or (bounds[0] + bounds[2]) // 2 < 0 or (bounds[0] + bounds[2]) // 2 >= 720 or (bounds[1] + bounds[3]) // 2 >= 1180:
-            print('LINE_SWITCH=STOP_TARGET_NOT_VISIBLE', flush=True)
-            return 'STOP', None
-        p.node_tap(options[0])
-        time.sleep(1.5)
+            pass
+        return ('NETWORK_IO' if error else 'STOP'), None
+    options = exact_text_nodes(picker, target)
+    if len(options) != 1:
+        # 精品5 is at the bottom edge on the known 720x1280 build. Scroll
+        # only inside the server list, then re-read and require one exact row.
         try:
-            settings = p.read_ui()
-            if block_on_other_email(settings):
+            p.adb('shell', 'input', 'swipe', '360', '1110', '360', '720', '450')
+            time.sleep(0.5)
+            picker = p.read_ui()
+            if block_on_other_email(picker):
                 print('ACCOUNT_IDENTITY=STOP_OTHER_EMAIL_VISIBLE', flush=True)
                 return 'STOP', None
-            chosen = p.node_by_id(settings, 'txt_line').get('text', '').strip()
+            options = exact_text_nodes(picker, target)
         except Exception:
-            print('LINE_SWITCH=STOP_SELECTED_LINE_UNREADABLE', flush=True)
-            return 'STOP', None
-        if chosen != target:
-            error = network_io_error(settings)
-            print('LINE_SWITCH=' + ('NETWORK_IO' if error else 'STOP_SELECTION_NOT_CONFIRMED'), flush=True)
-            try:
-                p.adb('shell', 'input', 'keyevent', '4')
-                time.sleep(1)
-            except Exception:
-                pass
-            return ('NETWORK_IO' if error else 'STOP'), None
-    print('LINE_SELECTED=' + target, flush=True)
+            options = []
+    if len(options) != 1:
+        print('LINE_SWITCH=STOP_TARGET_NOT_UNIQUE', flush=True)
+        try:
+            p.adb('shell', 'input', 'keyevent', '4')
+            time.sleep(1)
+        except Exception:
+            pass
+        return 'STOP', None
+    bounds = node_bounds(options[0])
+    if not bounds or (bounds[0] + bounds[2]) // 2 < 0 or (bounds[0] + bounds[2]) // 2 >= 720 or (bounds[1] + bounds[3]) // 2 >= 1180:
+        print('LINE_SWITCH=STOP_TARGET_NOT_VISIBLE', flush=True)
+        return 'STOP', None
+    clear_logcat()
+    p.node_tap(options[0])
+    time.sleep(1.5)
+    try:
+        selected_settings = p.read_ui()
+    except Exception:
+        print('LINE_SWITCH=STOP_SELECTED_SETTINGS_NOT_READABLE', flush=True)
+        return 'STOP', None
+    if block_on_other_email(selected_settings):
+        print('ACCOUNT_IDENTITY=STOP_OTHER_EMAIL_VISIBLE', flush=True)
+        return 'STOP', None
+    selected_image = capture_private_screenshot('server-selection-' + target, timeout=8)
+    if network_io_error(selected_settings, selected_image):
+        print('LINE_SWITCH=NETWORK_IO', flush=True)
+        return 'NETWORK_IO', None
+    selected_controls = p.nodes_by_id(selected_settings, 'txt_line')
+    if len(selected_controls) != 1 or '选择应用服务器' in texts(selected_settings):
+        print('LINE_SWITCH=STOP_SELECTION_SCREEN_NOT_VERIFIED', flush=True)
+        return 'STOP', None
+    print('LINE_SELECTION_TAPPED=' + target, flush=True)
     ui = go_back_to_account()
     if ui is None:
         print('LINE_SWITCH=STOP_ACCOUNT_SCREEN_NOT_REACHED', flush=True)
@@ -1149,6 +1146,11 @@ def persistent_status_after_attempt(server, timeout=CHECKIN_TARGET_WAIT_TIMEOUT)
     return status, ui
 
 
+def report_dual_page_status():
+    print('CHECKIN_PAGE_STATUS=已签到', flush=True)
+    print('PERSONAL_PAGE_STATUS=已签到', flush=True)
+
+
 def find_confirm_target(root):
     if root is None or verification_required(root):
         return {}
@@ -1165,7 +1167,10 @@ def find_confirm_target(root):
     return matches
 
 
-def retry_decision_after_network_error(server, ui=None, image_path=None, timeout=CHECKIN_TARGET_WAIT_TIMEOUT):
+def retry_decision_after_network_error(
+    server, ui=None, image_path=None, timeout=CHECKIN_TARGET_WAIT_TIMEOUT,
+    checkin_page_confirmed=False,
+):
     if IDENTITY_BLOCKED:
         print('RESULT=STOP_ACCOUNT_IDENTITY_BLOCKED_NO_ROUTE_RETRY', flush=True)
         return 1
@@ -1174,8 +1179,17 @@ def retry_decision_after_network_error(server, ui=None, image_path=None, timeout
     print('NETWORK_IO_ERROR_DETECTED=YES', flush=True)
     status, _ = persistent_status_after_attempt(server, timeout=max(0.0, timeout))
     if status == 'SIGNED_IN':
-        print('RESULT=SIGNIN_SUCCESS_PERSISTENT', flush=True)
-        return 0
+        if server not in ATTEMPTED_SERVERS:
+            print('RESULT=ALREADY_CHECKED_IN', flush=True)
+            return 0
+        if checkin_page_confirmed:
+            report_dual_page_status()
+            print('RESULT=SIGNIN_SUCCESS_PERSISTENT', flush=True)
+            return 0
+        print('PERSONAL_PAGE_STATUS=已签到', flush=True)
+        print('CHECKIN_PAGE_STATUS=UNCONFIRMED', flush=True)
+        print('RESULT=STOP_CHECKIN_PAGE_STATUS_UNCONFIRMED', flush=True)
+        return 1
     if status == 'AVAILABLE' or status == 'UNREAD':
         # The next server gets a fresh read-only status check before any tap.
         print('NETWORK_IO_RETRY_NEXT_DISTINCT_LINE=' + server, flush=True)
@@ -1216,6 +1230,8 @@ def attempt_on_server(server, initial_ui):
     seen_countdowns = set()
     ui = initial_ui
     entry_target = None
+
+    checkin_page_confirmed = False
 
     # Re-read until the account page exposes one exact, actionable semantic entry.
     while time.monotonic() < deadline:
@@ -1327,14 +1343,16 @@ def attempt_on_server(server, initial_ui):
             if ui is not None:
                 continue
             decision = retry_decision_after_network_error(
-                server, None, image_path, timeout=max(0.0, deadline - time.monotonic())
+                server, None, image_path, timeout=max(0.0, deadline - time.monotonic()),
+                checkin_page_confirmed=checkin_page_confirmed,
             )
             if decision is not None:
                 return decision
             continue
         if ui is None:
             decision = retry_decision_after_network_error(
-                server, None, image_path, timeout=max(0.0, deadline - time.monotonic())
+                server, None, image_path, timeout=max(0.0, deadline - time.monotonic()),
+                checkin_page_confirmed=checkin_page_confirmed,
             )
             if decision is not None:
                 return decision
@@ -1343,16 +1361,20 @@ def attempt_on_server(server, initial_ui):
         if block_on_other_email(ui):
             print('RESULT=STOP_OTHER_EMAIL_VISIBLE_NO_FURTHER_TAPS', flush=True)
             return 1
+        if success(ui):
+            checkin_page_confirmed = True
         decision = retry_decision_after_network_error(
-            server, ui, image_path, timeout=max(0.0, deadline - time.monotonic())
+            server, ui, image_path, timeout=max(0.0, deadline - time.monotonic()),
+            checkin_page_confirmed=checkin_page_confirmed,
         )
         if decision is not None:
             return decision
-        if success(ui):
+        if checkin_page_confirmed:
             status, _ = persistent_status_after_attempt(
                 server, timeout=max(0.0, deadline - time.monotonic())
             )
             if status == 'SIGNED_IN':
+                report_dual_page_status()
                 print('RESULT=SIGNIN_SUCCESS_PERSISTENT', flush=True)
                 return 0
             print('RESULT=STOP_SUCCESS_TOAST_NOT_PERSISTENT', flush=True)
@@ -1414,12 +1436,59 @@ def attempt_on_server(server, initial_ui):
                     after_confirm_ui, after_confirm_image,
                     timeout=max(0.1, deadline - time.monotonic()),
                 )
+                checkin_page_confirmed = success(after_confirm_ui)
+            observe_deadline = min(
+                deadline, time.monotonic() + CHECKIN_POST_CONFIRM_OBSERVE_SECONDS
+            )
+            while (
+                not checkin_page_confirmed
+                and not network_error_seen
+                and time.monotonic() < observe_deadline
+            ):
+                observation_remaining = max(0.1, observe_deadline - time.monotonic())
+                try:
+                    observed_ui = p.read_ui(timeout=max(
+                        0.1, min(APP_UI_COMMAND_TIMEOUT, observation_remaining)
+                    ))
+                except Exception:
+                    observed_ui = None
+                observation_image = capture_private_screenshot(
+                    '04b-after-confirm-ad-overlay-scan-' + server,
+                    timeout=min(3, observation_remaining),
+                )
+                observation_overlay = inspect_ad_popup(
+                    observed_ui, observation_image, deadline=observe_deadline
+                )
+                if block_on_other_email(observed_ui):
+                    print('RESULT=STOP_OTHER_EMAIL_VISIBLE_NO_FURTHER_TAPS', flush=True)
+                    return 1
+                if observation_overlay == 'CLEAR' and success(observed_ui):
+                    checkin_page_confirmed = True
+                network_error_seen = network_io_error(
+                    observed_ui, observation_image,
+                    timeout=min(
+                        APP_UI_COMMAND_TIMEOUT,
+                        max(0.1, observe_deadline - time.monotonic()),
+                    ),
+                )
+                if checkin_page_confirmed or network_error_seen:
+                    break
+                time.sleep(min(
+                    CHECKIN_POLL_INTERVAL,
+                    max(0.05, observe_deadline - time.monotonic()),
+                ))
             status, _ = persistent_status_after_attempt(
                 server, timeout=max(0.0, deadline - time.monotonic())
             )
             if status == 'SIGNED_IN':
-                print('RESULT=SIGNIN_SUCCESS_PERSISTENT', flush=True)
-                return 0
+                print('PERSONAL_PAGE_STATUS=已签到', flush=True)
+                if checkin_page_confirmed:
+                    report_dual_page_status()
+                    print('RESULT=SIGNIN_SUCCESS_PERSISTENT', flush=True)
+                    return 0
+                print('CHECKIN_PAGE_STATUS=UNCONFIRMED', flush=True)
+                print('RESULT=STOP_CHECKIN_PAGE_STATUS_UNCONFIRMED', flush=True)
+                return 1
             if network_error_seen and status in ('AVAILABLE', 'UNREAD'):
                 print('NETWORK_IO_RETRY_NEXT_DISTINCT_LINE=' + server, flush=True)
                 return 'RETRY'
@@ -1686,40 +1755,22 @@ def main():
         return 0
     SUMMARY_RESULT_CODE = 'CHECKIN_IN_PROGRESS'
 
-    settings = open_settings_from_account()
-    if settings is None:
-        print('RESULT=STOP_CURRENT_LINE_NOT_READABLE', flush=True)
-        return 1
-    current_server = p.node_by_id(settings, 'txt_line').get('text', '').strip()
-    if current_server not in ALLOWED_SERVERS:
-        print('RESULT=STOP_UNSUPPORTED_CURRENT_LINE', flush=True)
-        return 1
-    print('CURRENT_LINE=' + current_server, flush=True)
-    ui = go_back_to_account()
-    if ui is None:
-        print('RESULT=STOP_ACCOUNT_SCREEN_NOT_REACHED', flush=True)
-        return 1
-
-    for index, server in enumerate(server_order(current_server)):
+    for server in server_order():
         if server in ATTEMPTED_SERVERS:
             print('RESULT=STOP_DUPLICATE_LINE_BLOCKED', flush=True)
             return 1
-        if index == 0:
-            line_ui = ui
-        else:
-            switch_result, line_ui = switch_server(server)
-            if switch_result == 'NETWORK_IO':
-                # No check-in tap occurred on this line; move on once, then read status there.
-                print('NETWORK_IO_DURING_LINE_SWITCH=' + server, flush=True)
-                ui = read_authenticated_account_screen()
-                if ui is None:
-                    print('RESULT=STOP_ACCOUNT_SCREEN_NOT_REACHED_AFTER_LINE_ERROR', flush=True)
-                    return 1
-                continue
-            if switch_result != 'OK' or line_ui is None:
-                print('RESULT=STOP_LINE_SWITCH_UNVERIFIED', flush=True)
+        switch_result, line_ui = switch_server(server)
+        if switch_result == 'NETWORK_IO':
+            # Only a detected network-I/O error advances to the next distinct line.
+            print('NETWORK_IO_DURING_LINE_SWITCH=' + server, flush=True)
+            ui = read_authenticated_account_screen()
+            if ui is None:
+                print('RESULT=STOP_ACCOUNT_SCREEN_NOT_REACHED_AFTER_LINE_ERROR', flush=True)
                 return 1
-            ui = line_ui
+            continue
+        if switch_result != 'OK' or line_ui is None:
+            print('RESULT=STOP_LINE_SWITCH_UNVERIFIED', flush=True)
+            return 1
 
         if not AUTHENTICATED or not authenticated_account_screen(line_ui):
             print('RESULT=STOP_EXPECTED_ACCOUNT_NOT_VERIFIED_NO_CLICK', flush=True)

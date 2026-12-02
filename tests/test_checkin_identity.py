@@ -346,31 +346,36 @@ class CheckinIdentityTests(unittest.TestCase):
 
     def test_switching_line_without_entry_tap_is_not_reported_as_attempted(self):
         settings_before = ET.fromstring(
-            '<hierarchy><node resource-id="app:id/txt_line" text="精品3"/></hierarchy>'
+            '<hierarchy><node resource-id="app:id/txt_line" text="CURRENT_LINE_UNREADABLE" '
+            'enabled="true" visible-to-user="true" clickable="true" bounds="[10,10][100,50]"/></hierarchy>'
         )
         picker = ET.fromstring(
             '<hierarchy><node text="选择应用服务器"/>'
-            '<node text="精品1" enabled="true" visible-to-user="true" bounds="[10,10][100,50]"/>'
+            '<node text="精品3" enabled="true" visible-to-user="true" bounds="[10,10][100,50]"/>'
             '</hierarchy>'
         )
         settings_after = ET.fromstring(
-            '<hierarchy><node resource-id="app:id/txt_line" text="精品1"/></hierarchy>'
+            '<hierarchy><node resource-id="app:id/txt_line" text="STILL_UNREADABLE" '
+            'bounds="[10,10][100,50]"/></hierarchy>'
         )
         summary_path = Path(_EVIDENCE_TMP.name) / 'switch-only-summary.txt'
         summary_path.write_text('', encoding='utf-8')
 
         with patch.dict(os.environ, {'GITHUB_STEP_SUMMARY': str(summary_path)}), \
              patch.object(checkin, 'open_settings_from_account', return_value=settings_before), \
-             patch.object(checkin, 'tap_unique_text', return_value=True), \
              patch.object(probe, 'read_ui', side_effect=[picker, settings_after]), \
              patch.object(checkin, 'go_back_to_account', return_value=account_page(checkin.EXPECTED_USER)), \
+             patch.object(checkin, 'capture_private_screenshot', return_value=None), \
+             patch.object(checkin, 'network_io_error', return_value=False), \
              patch.object(probe, 'node_tap') as tap, \
+             patch.object(probe, 'adb'), \
              patch.object(checkin.time, 'sleep'):
-            result, _ = checkin.switch_server('精品1')
+            result, _ = checkin.switch_server('精品3')
             checkin.write_step_summary()
 
         self.assertEqual(result, 'OK')
-        tap.assert_called_once()  # server-picker selection only, not the check-in entry
+        self.assertEqual(tap.call_count, 2)  # line selector and 精品3 row; no check-in entry tap
+        self.assertEqual(tap.call_args_list[-1].args[0].get('text'), '精品3')
         self.assertEqual(checkin.SUMMARY_ATTEMPTED_ROUTES, [])
         self.assertFalse(checkin.ENTRY_CLICK_ATTEMPTED)
         self.assertIn('attempted_routes=none', summary_path.read_text(encoding='utf-8'))
@@ -438,7 +443,57 @@ class CheckinIdentityTests(unittest.TestCase):
         self.assertLessEqual(len(checkin.SUMMARY_ATTEMPTED_ROUTES), 5)
 
     def test_server_order_is_explicitly_premium_three_first(self):
-        self.assertEqual(checkin.server_order('精品2'), ['精品3', '精品1', '精品2', '优化1', '精品5'])
+        self.assertEqual(checkin.server_order(), ['精品3', '精品1', '精品2', '优化1', '精品5'])
+
+    def test_settings_screen_does_not_require_readable_current_line_text(self):
+        account = account_page(checkin.EXPECTED_USER)
+        settings = ET.fromstring(
+            '<hierarchy><node resource-id="app:id/txt_line" text="CURRENT_LINE_UNREADABLE" '
+            'bounds="[10,10][100,50]"/></hierarchy>'
+        )
+        with patch.object(checkin, 'read_authenticated_account_screen', return_value=account), \
+             patch.object(checkin, 'tap_unique_text', return_value=True), \
+             patch.object(probe, 'read_ui', return_value=settings), \
+             patch.object(probe, 'node_by_id') as node_by_id, \
+             patch.object(checkin.time, 'sleep'):
+            result = checkin.open_settings_from_account()
+        self.assertIs(result, settings)
+        node_by_id.assert_not_called()
+
+    def test_main_selects_premium_three_before_first_checkin_attempt(self):
+        initial = account_page(checkin.EXPECTED_USER)
+        with patch.dict(os.environ, {
+            'NCAT_USERNAME': checkin.EXPECTED_USER,
+            'NCAT_PASSWORD': 'mock-only-not-a-real-secret',
+            'CHECKIN_MODE': 'checkin',
+        }, clear=True), \
+             patch.object(checkin, 'start_app_and_wait_for_account_ui',
+                          return_value=(initial, 'AUTHENTICATED_EXPECTED')), \
+             patch.object(checkin, 'account_status', side_effect=('AVAILABLE', 'AVAILABLE')), \
+             patch.object(checkin, 'switch_server', return_value=('OK', initial)) as switch_server, \
+             patch.object(checkin, 'attempt_on_server', return_value=0) as attempt, \
+             patch.object(checkin, 'evidence'):
+            result = checkin.main()
+        self.assertEqual(result, 0)
+        switch_server.assert_called_once_with('精品3')
+        attempt.assert_called_once_with('精品3', initial)
+
+    def test_network_io_result_after_a_line_tap_requires_checkin_page_confirmation(self):
+        checkin.ATTEMPTED_SERVERS.add('精品3')
+        with patch.object(checkin, 'network_io_error', return_value=True), \
+             patch.object(checkin, 'persistent_status_after_attempt', return_value=('SIGNED_IN', None)), \
+             contextlib.redirect_stdout(io.StringIO()) as output:
+            unconfirmed = checkin.retry_decision_after_network_error(
+                '精品3', checkin_page_confirmed=False
+            )
+            confirmed = checkin.retry_decision_after_network_error(
+                '精品3', checkin_page_confirmed=True
+            )
+        self.assertEqual(unconfirmed, 1)
+        self.assertEqual(confirmed, 0)
+        self.assertIn('STOP_CHECKIN_PAGE_STATUS_UNCONFIRMED', output.getvalue())
+        self.assertIn('CHECKIN_PAGE_STATUS=已签到', output.getvalue())
+        self.assertIn('PERSONAL_PAGE_STATUS=已签到', output.getvalue())
 
     def test_today_signin_entry_requires_one_visible_semantic_control_and_ignores_ads(self):
         root = ET.fromstring(
@@ -563,12 +618,15 @@ class CheckinIdentityTests(unittest.TestCase):
         tap.assert_not_called()
         self.assertFalse(checkin.ENTRY_CLICK_ATTEMPTED)
 
-    def test_attempt_confirms_only_once_and_requires_persistent_account_status(self):
+    def test_attempt_confirms_only_once_and_requires_both_page_statuses(self):
         account = account_page(checkin.EXPECTED_USER)
         confirm = ET.fromstring(
             '<hierarchy><node resource-id="app:id/btn_confirm_checkin" text="点击签到" '
             'class="android.widget.Button" enabled="true" visible-to-user="true" '
             'clickable="true" bounds="[20,1000][220,1070]"/></hierarchy>'
+        )
+        checkin_success = ET.fromstring(
+            '<hierarchy><node text="签到成功" visible-to-user="true"/></hierarchy>'
         )
         checkin.AUTHENTICATED = True
         checkin.EXPECTED_ACCOUNT_VERIFIED_THIS_RUN = True
@@ -578,18 +636,17 @@ class CheckinIdentityTests(unittest.TestCase):
             checkin.SUMMARY_TODAY_STATUS = 'SIGNED_IN'
             return 'SIGNED_IN', account
 
-        with patch.object(probe, 'read_ui', side_effect=[account, confirm, confirm, confirm]), \
+        with patch.object(probe, 'read_ui', side_effect=[account, confirm, confirm, confirm, checkin_success]), \
              patch.object(checkin, 'capture_private_screenshot', return_value=None), \
              patch.object(checkin, 'inspect_ad_popup', return_value='CLEAR'), \
              patch.object(checkin, 'clear_logcat'), \
              patch.object(checkin, 'evidence'), \
              patch.object(checkin, 'record_countdown'), \
-             patch.object(checkin, 'success', return_value=False), \
              patch.object(checkin, 'retry_decision_after_network_error', return_value=None), \
              patch.object(checkin, 'network_io_error', return_value=False), \
              patch.object(checkin, 'persistent_status_after_attempt', side_effect=persistent) as status, \
              patch.object(probe, 'node_tap') as tap, \
-             contextlib.redirect_stdout(io.StringIO()):
+             contextlib.redirect_stdout(io.StringIO()) as output:
             result = checkin.attempt_on_server('精品3', account)
 
         self.assertEqual(result, 0)
@@ -598,6 +655,8 @@ class CheckinIdentityTests(unittest.TestCase):
         self.assertTrue(checkin.CONFIRM_CLICK_ATTEMPTED)
         status.assert_called_once()
         self.assertEqual(checkin.SUMMARY_TODAY_STATUS, 'SIGNED_IN')
+        self.assertIn('CHECKIN_PAGE_STATUS=已签到', output.getvalue())
+        self.assertIn('PERSONAL_PAGE_STATUS=已签到', output.getvalue())
 
     def test_route_retry_requires_explicit_network_io_error(self):
         with patch.object(checkin, 'network_io_error', return_value=False), \
