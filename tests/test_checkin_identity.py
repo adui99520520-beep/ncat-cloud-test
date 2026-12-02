@@ -72,8 +72,9 @@ class CheckinIdentityTests(unittest.TestCase):
         checkin.CHECKIN_MODE = 'checkin'
         checkin.SUMMARY_MODE = 'checkin'
         checkin.SUMMARY_IDENTITY_STATUS = 'UNKNOWN'
-        checkin.SUMMARY_TODAY_STATUS = 'NOT_READ'
-        checkin.SUMMARY_ATTEMPTED_ROUTES.clear()
+        checkin.SUMMARY_INITIAL_STATUS = 'NOT_READ'
+        checkin.SUMMARY_FINAL_STATUS = 'NOT_READ'
+        checkin.SUMMARY_ATTEMPTS.clear()
         checkin.ENTRY_CLICK_ATTEMPTED = False
         checkin.CONFIRM_CLICK_ATTEMPTED = False
         checkin.SUMMARY_RESULT_CODE = 'NOT_STARTED'
@@ -242,11 +243,10 @@ class CheckinIdentityTests(unittest.TestCase):
         self.assertEqual(summary, [
             'mode=verify',
             'identity_status=VERIFIED_EXPECTED',
-            'today_status=AVAILABLE',
-            'attempted_routes=none',
-            'entry_click_attempted=no',
-            'confirmation_click_attempted=no',
+            'initial_status=AVAILABLE',
+            'final_status=AVAILABLE',
             'result_code=VERIFY_STATUS_AVAILABLE',
+            'attempt_count=0',
         ])
         joined = '\n'.join(summary)
         for forbidden in (
@@ -264,11 +264,10 @@ class CheckinIdentityTests(unittest.TestCase):
         self.assertEqual(calls['tap'], 0)
         self.assertEqual(calls['settings'], 0)
         self.assertEqual(calls['evidence'], 0)
-        self.assertEqual(summary[2], 'today_status=SIGNED_IN')
-        self.assertEqual(summary[3], 'attempted_routes=none')
-        self.assertEqual(summary[4], 'entry_click_attempted=no')
-        self.assertEqual(summary[5], 'confirmation_click_attempted=no')
-        self.assertEqual(summary[6], 'result_code=ALREADY_CHECKED_IN')
+        self.assertEqual(summary[2], 'initial_status=SIGNED_IN')
+        self.assertEqual(summary[3], 'final_status=SIGNED_IN')
+        self.assertEqual(summary[4], 'result_code=ALREADY_CHECKED_IN')
+        self.assertEqual(summary[5], 'attempt_count=0')
 
     def test_verify_mode_unknown_or_other_identity_stops_without_click(self):
         cases = (
@@ -285,10 +284,10 @@ class CheckinIdentityTests(unittest.TestCase):
                 self.assertEqual(calls['tap'], 0)
                 self.assertEqual(calls['settings'], 0)
                 self.assertEqual(summary[1], 'identity_status=' + identity_code)
-                self.assertEqual(summary[2], 'today_status=NOT_READ')
-                self.assertEqual(summary[4], 'entry_click_attempted=no')
-                self.assertEqual(summary[5], 'confirmation_click_attempted=no')
-                self.assertEqual(summary[6], 'result_code=' + result_code)
+                self.assertEqual(summary[2], 'initial_status=NOT_READ')
+                self.assertEqual(summary[3], 'final_status=NOT_READ')
+                self.assertEqual(summary[4], 'result_code=' + result_code)
+                self.assertEqual(summary[5], 'attempt_count=0')
                 self.assertEqual(calls['private_screenshot'], 1 if state == 'UNKNOWN' else 0)
 
     def test_verify_mode_unknown_current_day_status_stops_without_click(self):
@@ -300,9 +299,10 @@ class CheckinIdentityTests(unittest.TestCase):
         self.assertEqual(calls['tap'], 0)
         self.assertEqual(calls['settings'], 0)
         self.assertEqual(calls['evidence'], 0)
-        self.assertEqual(summary[2], 'today_status=UNKNOWN')
-        self.assertEqual(summary[4], 'entry_click_attempted=no')
-        self.assertEqual(summary[5], 'confirmation_click_attempted=no')
+        self.assertEqual(summary[2], 'initial_status=UNKNOWN')
+        self.assertEqual(summary[3], 'final_status=UNKNOWN')
+        self.assertEqual(summary[4], 'result_code=STOP_STATUS_UNKNOWN')
+        self.assertEqual(summary[5], 'attempt_count=0')
 
     def test_invalid_mode_stops_before_app_or_click(self):
         result, summary, calls = self.run_with_mock_app(
@@ -313,22 +313,47 @@ class CheckinIdentityTests(unittest.TestCase):
         self.assertEqual(calls['tap'], 0)
         self.assertEqual(calls['wait'], 0)
         self.assertEqual(summary[0], 'mode=invalid')
-        self.assertEqual(summary[4], 'entry_click_attempted=no')
-        self.assertEqual(summary[5], 'confirmation_click_attempted=no')
+        self.assertEqual(summary[2], 'initial_status=NOT_READ')
+        self.assertEqual(summary[3], 'final_status=NOT_READ')
+        self.assertEqual(summary[4], 'result_code=STOP_INVALID_MODE')
         self.assertNotIn('unsafe-mode', '\n'.join(summary))
 
-    def test_checkin_default_retains_identity_gate(self):
+    def test_missing_mode_stops_instead_of_defaulting_to_mutating_checkin(self):
+        result, summary, calls = self.run_with_mock_app(
+            None, None, 'UNKNOWN', 'missing-mode-summary.txt'
+        )
+        self.assertEqual(result, 1)
+        self.assertEqual(calls['adb'], 0)
+        self.assertEqual(calls['tap'], 0)
+        self.assertEqual(calls['wait'], 0)
+        self.assertEqual(summary[0], 'mode=invalid')
+        self.assertEqual(summary[2], 'initial_status=NOT_READ')
+        self.assertEqual(summary[3], 'final_status=NOT_READ')
+        self.assertEqual(summary[4], 'result_code=STOP_INVALID_MODE')
+
+    def test_workflow_requires_explicit_mode_and_has_no_checkin_default(self):
+        workflow = (REPO_ROOT / '.github/workflows/checkin-evidence.yml').read_text(encoding='utf-8')
+        mode_input = workflow.split('      mode:\n', 1)[1].split('permissions:', 1)[0]
+        self.assertIn('required: true', mode_input)
+        self.assertIn('type: choice', mode_input)
+        self.assertIn('- checkin', mode_input)
+        self.assertIn('- verify', mode_input)
+        self.assertNotIn('default:', mode_input)
+        self.assertIn('CHECKIN_MODE: ${{ inputs.mode }}', workflow)
+        self.assertNotIn("inputs.mode || 'checkin'", workflow)
+
+    def test_explicit_checkin_retains_identity_gate(self):
         nickname_only = account_page('文艺的雪糕')
         result, summary, calls = self.run_with_mock_app(
-            None, nickname_only, 'AUTHENTICATED_IDENTITY_UNVERIFIED', 'checkin-identity-gate.txt'
+            'checkin', nickname_only, 'AUTHENTICATED_IDENTITY_UNVERIFIED', 'checkin-identity-gate.txt'
         )
         self.assertEqual(result, 1)
         self.assertEqual(calls['tap'], 0)
         self.assertEqual(calls['settings'], 0)
         self.assertEqual(summary[0], 'mode=checkin')
         self.assertEqual(summary[1], 'identity_status=UNVERIFIED')
-        self.assertEqual(summary[2], 'today_status=NOT_READ')
-        self.assertEqual(summary[6], 'result_code=STOP_IDENTITY_UNVERIFIED')
+        self.assertEqual(summary[2], 'initial_status=NOT_READ')
+        self.assertEqual(summary[4], 'result_code=STOP_IDENTITY_UNVERIFIED')
 
     def test_checkin_mode_stops_on_unknown_status_before_route_or_click(self):
         expected = account_page(checkin.EXPECTED_USER, status='Loading')
@@ -339,10 +364,9 @@ class CheckinIdentityTests(unittest.TestCase):
         self.assertEqual(calls['tap'], 0)
         self.assertEqual(calls['settings'], 0)
         self.assertEqual(summary[1], 'identity_status=VERIFIED_EXPECTED')
-        self.assertEqual(summary[2], 'today_status=UNKNOWN')
-        self.assertEqual(summary[3], 'attempted_routes=none')
-        self.assertEqual(summary[4], 'entry_click_attempted=no')
-        self.assertEqual(summary[5], 'confirmation_click_attempted=no')
+        self.assertEqual(summary[2], 'initial_status=UNKNOWN')
+        self.assertEqual(summary[3], 'final_status=UNKNOWN')
+        self.assertEqual(summary[5], 'attempt_count=0')
 
     def test_switching_line_without_entry_tap_is_not_reported_as_attempted(self):
         settings_before = ET.fromstring(
@@ -371,11 +395,11 @@ class CheckinIdentityTests(unittest.TestCase):
 
         self.assertEqual(result, 'OK')
         tap.assert_called_once()  # server-picker selection only, not the check-in entry
-        self.assertEqual(checkin.SUMMARY_ATTEMPTED_ROUTES, [])
+        self.assertEqual(checkin.SUMMARY_ATTEMPTS, [])
         self.assertFalse(checkin.ENTRY_CLICK_ATTEMPTED)
-        self.assertIn('attempted_routes=none', summary_path.read_text(encoding='utf-8'))
+        self.assertIn('attempt_count=0', summary_path.read_text(encoding='utf-8'))
 
-    def test_checkin_summary_lists_ordered_allowlisted_routes_only_after_entry_taps(self):
+    def test_checkin_summary_keeps_initial_final_and_each_route_attempt_separate(self):
         raw_ui = 'RAW_PAGE_TEXT password=mock-only-not-a-real-secret token=mock-token code=123456'
         initial = account_page(
             checkin.EXPECTED_USER, status='今日签到', extra=xml_node('debug', raw_ui)
@@ -385,13 +409,14 @@ class CheckinIdentityTests(unittest.TestCase):
         checkin.INITIAL_STATUS_AVAILABLE = True
         checkin.SUMMARY_MODE = 'checkin'
         checkin.SUMMARY_IDENTITY_STATUS = 'VERIFIED_EXPECTED'
-        checkin.SUMMARY_TODAY_STATUS = 'AVAILABLE'
+        checkin.SUMMARY_INITIAL_STATUS = 'AVAILABLE'
+        checkin.SUMMARY_FINAL_STATUS = 'AVAILABLE'
         checkin.SUMMARY_RESULT_CODE = 'CHECKIN_COMPLETE'
         summary_path = Path(_EVIDENCE_TMP.name) / 'ordered-routes-summary.txt'
         summary_path.write_text('', encoding='utf-8')
 
         def signed_in(_server, timeout=None):
-            checkin.SUMMARY_TODAY_STATUS = 'SIGNED_IN'
+            checkin.set_final_status('SIGNED_IN')
             return 'SIGNED_IN', initial
 
         with patch.dict(os.environ, {'GITHUB_STEP_SUMMARY': str(summary_path)}), \
@@ -409,33 +434,92 @@ class CheckinIdentityTests(unittest.TestCase):
              patch.object(checkin.time, 'sleep'):
             first = checkin.attempt_on_server('精品3', initial)
             second = checkin.attempt_on_server('精品1', initial)
+            checkin.set_route_result('精品3', 'SIGNIN_SUCCESS_PERSISTENT')
+            checkin.set_route_result('精品1', 'SIGNIN_SUCCESS_PERSISTENT')
             checkin.write_step_summary()
 
         self.assertEqual((first, second), (0, 0))
         self.assertEqual(tap.call_count, 2)
-        self.assertEqual(checkin.SUMMARY_ATTEMPTED_ROUTES, ['精品3', '精品1'])
+        self.assertEqual(checkin.SUMMARY_INITIAL_STATUS, 'AVAILABLE')
+        self.assertEqual(checkin.SUMMARY_FINAL_STATUS, 'SIGNED_IN')
+        self.assertEqual([record['route'] for record in checkin.SUMMARY_ATTEMPTS], ['精品3', '精品1'])
         summary = summary_path.read_text(encoding='utf-8')
-        self.assertIn('attempted_routes=精品3,精品1', summary)
-        self.assertIn('entry_click_attempted=yes', summary)
-        self.assertIn('confirmation_click_attempted=no', summary)
-        routes_value = next(line.split('=', 1)[1] for line in summary.splitlines() if line.startswith('attempted_routes='))
-        routes = [] if routes_value == 'none' else routes_value.split(',')
-        self.assertLessEqual(len(routes), 5)
-        self.assertTrue(all(route in checkin.ALLOWED_SERVERS for route in routes))
+        self.assertIn('initial_status=AVAILABLE', summary)
+        self.assertIn('final_status=SIGNED_IN', summary)
+        self.assertIn('attempt_count=2', summary)
+        self.assertIn('attempt_1_route=精品3', summary)
+        self.assertIn('attempt_1_precheck_status=AVAILABLE', summary)
+        self.assertIn('attempt_1_entry_click_attempted=yes', summary)
+        self.assertIn('attempt_1_confirmation_click_attempted=no', summary)
+        self.assertIn('attempt_1_result_code=SIGNIN_SUCCESS_PERSISTENT', summary)
+        self.assertIn('attempt_2_route=精品1', summary)
+        self.assertIn('attempt_2_entry_click_attempted=yes', summary)
+        self.assertIn('attempt_2_result_code=SIGNIN_SUCCESS_PERSISTENT', summary)
         for forbidden in (
-            checkin.EXPECTED_USER, 'RAW_PAGE_TEXT', 'mock-only-not-a-real-secret',
-            'mock-token', '123456', '今日签到', '点击签到',
+            checkin.EXPECTED_USER, 'other@example.invalid', 'RAW_PAGE_TEXT',
+            'mock-only-not-a-real-secret', 'mock-token', '123456', '今日签到', '点击签到',
         ):
             self.assertNotIn(forbidden, summary)
 
+    def test_route_records_bind_confirmation_to_the_correct_route(self):
+        checkin.SUMMARY_INITIAL_STATUS = 'AVAILABLE'
+        checkin.SUMMARY_FINAL_STATUS = 'SIGNED_IN'
+        self.assertIsNotNone(checkin.record_route_precheck('精品3', 'AVAILABLE'))
+        self.assertTrue(checkin.record_route_attempt('精品3'))
+        self.assertTrue(checkin.record_confirmation_attempt('精品3'))
+        self.assertTrue(checkin.set_route_result('精品3', 'SIGNIN_SUCCESS_PERSISTENT'))
+        self.assertIsNotNone(checkin.record_route_precheck('精品1', 'SIGNED_IN'))
+        self.assertTrue(checkin.set_route_result('精品1', 'ALREADY_CHECKED_IN'))
+        summary_path = Path(_EVIDENCE_TMP.name) / 'route-scoped-clicks.txt'
+        summary_path.write_text('', encoding='utf-8')
+        with patch.dict(os.environ, {'GITHUB_STEP_SUMMARY': str(summary_path)}):
+            checkin.write_step_summary()
+        summary = summary_path.read_text(encoding='utf-8')
+        self.assertIn('attempt_1_confirmation_click_attempted=yes', summary)
+        self.assertIn('attempt_2_precheck_status=SIGNED_IN', summary)
+        self.assertIn('attempt_2_entry_click_attempted=no', summary)
+        self.assertIn('attempt_2_confirmation_click_attempted=no', summary)
+        self.assertIn('initial_status=AVAILABLE', summary)
+        self.assertIn('final_status=SIGNED_IN', summary)
+
+    def test_summary_filters_unallowlisted_routes_and_unknown_attempt_values(self):
+        checkin.SUMMARY_ATTEMPTS.extend((
+            {
+                'route': 'RAW_PAGE_TEXT', 'precheck_status': 'secret page text',
+                'entry_click_attempted': True, 'confirmation_click_attempted': True,
+                'result_code': 'RAW_RESULT',
+            },
+            {
+                'route': '精品3', 'precheck_status': 'secret page text',
+                'entry_click_attempted': 'yes', 'confirmation_click_attempted': True,
+                'result_code': 'RAW_RESULT',
+            },
+        ))
+        summary_path = Path(_EVIDENCE_TMP.name) / 'summary-allowlist.txt'
+        summary_path.write_text('', encoding='utf-8')
+        with patch.dict(os.environ, {'GITHUB_STEP_SUMMARY': str(summary_path)}):
+            checkin.write_step_summary()
+        summary = summary_path.read_text(encoding='utf-8')
+        self.assertIn('attempt_count=1', summary)
+        self.assertIn('attempt_1_route=精品3', summary)
+        self.assertIn('attempt_1_precheck_status=UNKNOWN', summary)
+        self.assertIn('attempt_1_entry_click_attempted=no', summary)
+        self.assertIn('attempt_1_confirmation_click_attempted=yes', summary)
+        self.assertIn('attempt_1_result_code=CHECKIN_STOP', summary)
+        self.assertNotIn('RAW_PAGE_TEXT', summary)
+        self.assertNotIn('secret page text', summary)
+        self.assertNotIn('RAW_RESULT', summary)
+
     def test_route_attempt_recorder_rejects_non_allowlisted_and_caps_at_five(self):
+        self.assertIsNone(checkin.record_route_precheck('RAW_PAGE_TEXT', 'AVAILABLE'))
         self.assertFalse(checkin.record_route_attempt('RAW_PAGE_TEXT'))
         for server in checkin.ALLOWED_SERVERS:
+            self.assertIsNotNone(checkin.record_route_precheck(server, 'AVAILABLE'))
             self.assertTrue(checkin.record_route_attempt(server))
-        self.assertEqual(checkin.SUMMARY_ATTEMPTED_ROUTES, list(checkin.ALLOWED_SERVERS))
+        self.assertEqual([item['route'] for item in checkin.SUMMARY_ATTEMPTS], list(checkin.ALLOWED_SERVERS))
         self.assertFalse(checkin.record_route_attempt(checkin.ALLOWED_SERVERS[0]))
-        self.assertFalse(checkin.record_route_attempt('another-unlisted-route'))
-        self.assertLessEqual(len(checkin.SUMMARY_ATTEMPTED_ROUTES), 5)
+        self.assertIsNone(checkin.record_route_precheck('another-unlisted-route', 'AVAILABLE'))
+        self.assertLessEqual(len(checkin.SUMMARY_ATTEMPTS), 5)
 
     def test_server_order_is_explicitly_premium_three_first(self):
         self.assertEqual(checkin.server_order('精品2'), ['精品3', '精品1', '精品2', '优化1', '精品5'])
@@ -575,7 +659,7 @@ class CheckinIdentityTests(unittest.TestCase):
         checkin.INITIAL_STATUS_AVAILABLE = True
 
         def persistent(server, timeout=None):
-            checkin.SUMMARY_TODAY_STATUS = 'SIGNED_IN'
+            checkin.set_final_status('SIGNED_IN')
             return 'SIGNED_IN', account
 
         with patch.object(probe, 'read_ui', side_effect=[account, confirm, confirm, confirm]), \
@@ -597,7 +681,10 @@ class CheckinIdentityTests(unittest.TestCase):
         self.assertTrue(checkin.ENTRY_CLICK_ATTEMPTED)
         self.assertTrue(checkin.CONFIRM_CLICK_ATTEMPTED)
         status.assert_called_once()
-        self.assertEqual(checkin.SUMMARY_TODAY_STATUS, 'SIGNED_IN')
+        self.assertEqual(checkin.SUMMARY_FINAL_STATUS, 'SIGNED_IN')
+        attempt = checkin.route_attempt_record('精品3')
+        self.assertTrue(attempt['entry_click_attempted'])
+        self.assertTrue(attempt['confirmation_click_attempted'])
 
     def test_route_retry_requires_explicit_network_io_error(self):
         with patch.object(checkin, 'network_io_error', return_value=False), \
@@ -1230,10 +1317,10 @@ class CheckinIdentityTests(unittest.TestCase):
         tap.assert_not_called()
         adb.assert_not_called()
         lines = summary.read_text(encoding='utf-8').splitlines()
-        self.assertEqual(lines[4], 'entry_click_attempted=no')
-        self.assertEqual(lines[5], 'confirmation_click_attempted=no')
-        self.assertEqual(lines[3], 'attempted_routes=none')
-        self.assertEqual(lines[6], 'result_code=STOP_VERIFICATION_REQUIRED')
+        self.assertEqual(lines[2], 'initial_status=NOT_READ')
+        self.assertEqual(lines[3], 'final_status=NOT_READ')
+        self.assertEqual(lines[4], 'result_code=STOP_VERIFICATION_REQUIRED')
+        self.assertEqual(lines[5], 'attempt_count=0')
 
     def test_verify_mode_accessibility_challenge_stops_with_explicit_code(self):
         summary = Path(_EVIDENCE_TMP.name) / 'verify-accessibility-challenge.txt'
@@ -1255,10 +1342,10 @@ class CheckinIdentityTests(unittest.TestCase):
         tap.assert_not_called()
         adb.assert_not_called()
         lines = summary.read_text(encoding='utf-8').splitlines()
-        self.assertEqual(lines[3], 'attempted_routes=none')
-        self.assertEqual(lines[4], 'entry_click_attempted=no')
-        self.assertEqual(lines[5], 'confirmation_click_attempted=no')
-        self.assertEqual(lines[6], 'result_code=STOP_VERIFICATION_REQUIRED')
+        self.assertEqual(lines[2], 'initial_status=NOT_READ')
+        self.assertEqual(lines[3], 'final_status=NOT_READ')
+        self.assertEqual(lines[4], 'result_code=STOP_VERIFICATION_REQUIRED')
+        self.assertEqual(lines[5], 'attempt_count=0')
 
     def test_post_login_waits_through_login_form_until_account_page(self):
         account = account_page(checkin.EXPECTED_USER)

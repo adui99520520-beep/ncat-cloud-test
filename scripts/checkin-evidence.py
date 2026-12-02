@@ -80,11 +80,19 @@ IDENTITY_BLOCKED = False
 CHECKIN_MODE = 'checkin'
 SUMMARY_MODE = 'checkin'
 SUMMARY_IDENTITY_STATUS = 'UNKNOWN'
-SUMMARY_TODAY_STATUS = 'NOT_READ'
-SUMMARY_ATTEMPTED_ROUTES = []
+SUMMARY_INITIAL_STATUS = 'NOT_READ'
+SUMMARY_FINAL_STATUS = 'NOT_READ'
+SUMMARY_ATTEMPTS = []
 ENTRY_CLICK_ATTEMPTED = False
 CONFIRM_CLICK_ATTEMPTED = False
 SUMMARY_RESULT_CODE = 'NOT_STARTED'
+SUMMARY_STATUS_CODES = frozenset(('NOT_READ', 'AVAILABLE', 'SIGNED_IN', 'UNKNOWN'))
+ATTEMPT_RESULT_CODES = frozenset((
+    'PRECHECK_AVAILABLE', 'PRECHECK_SIGNED_IN', 'PRECHECK_UNKNOWN',
+    'ENTRY_CLICK_ATTEMPTED', 'CONFIRMATION_CLICK_ATTEMPTED',
+    'ALREADY_CHECKED_IN', 'SIGNIN_SUCCESS_PERSISTENT', 'RETRY_NETWORK_IO',
+    'NETWORK_IO_BEFORE_TAP', 'CHECKIN_STOP',
+))
 SUMMARY_RESULT_CODES = frozenset((
     'NOT_STARTED', 'STOP_INVALID_MODE', 'STOP_ACCOUNT_CONFIG',
     'STOP_IDENTITY_UNVERIFIED', 'STOP_VERIFICATION_REQUIRED', 'STOP_APP_UI_UNKNOWN', 'STOP_STATUS_UNKNOWN',
@@ -112,25 +120,48 @@ def write_step_summary():
     identity = SUMMARY_IDENTITY_STATUS if SUMMARY_IDENTITY_STATUS in (
         'UNKNOWN', 'VERIFIED_EXPECTED', 'UNVERIFIED', 'OTHER_ACCOUNT'
     ) else 'UNKNOWN'
-    status = SUMMARY_TODAY_STATUS if SUMMARY_TODAY_STATUS in (
-        'NOT_READ', 'AVAILABLE', 'SIGNED_IN', 'UNKNOWN'
-    ) else 'UNKNOWN'
-    routes = []
-    for server in SUMMARY_ATTEMPTED_ROUTES:
-        if server in ALLOWED_SERVERS and server not in routes:
-            routes.append(server)
-            if len(routes) == 5:
-                break
+    initial_status = SUMMARY_INITIAL_STATUS if SUMMARY_INITIAL_STATUS in SUMMARY_STATUS_CODES else 'UNKNOWN'
+    final_status = SUMMARY_FINAL_STATUS if SUMMARY_FINAL_STATUS in SUMMARY_STATUS_CODES else 'UNKNOWN'
     result = SUMMARY_RESULT_CODE if SUMMARY_RESULT_CODE in SUMMARY_RESULT_CODES else 'UNKNOWN'
-    lines = (
+    attempts = []
+    for item in SUMMARY_ATTEMPTS:
+        if not isinstance(item, dict):
+            continue
+        route = item.get('route')
+        if route not in ALLOWED_SERVERS or any(old['route'] == route for old in attempts):
+            continue
+        if len(attempts) >= 5:
+            break
+        precheck = item.get('precheck_status')
+        if precheck not in SUMMARY_STATUS_CODES:
+            precheck = 'UNKNOWN'
+        attempt_result = item.get('result_code')
+        if attempt_result not in ATTEMPT_RESULT_CODES:
+            attempt_result = 'CHECKIN_STOP'
+        attempts.append({
+            'route': route,
+            'precheck_status': precheck,
+            'entry_click_attempted': item.get('entry_click_attempted') is True,
+            'confirmation_click_attempted': item.get('confirmation_click_attempted') is True,
+            'result_code': attempt_result,
+        })
+    lines = [
         'mode=' + mode,
         'identity_status=' + identity,
-        'today_status=' + status,
-        'attempted_routes=' + (','.join(routes) if routes else 'none'),
-        'entry_click_attempted=' + ('yes' if ENTRY_CLICK_ATTEMPTED else 'no'),
-        'confirmation_click_attempted=' + ('yes' if CONFIRM_CLICK_ATTEMPTED else 'no'),
+        'initial_status=' + initial_status,
+        'final_status=' + final_status,
         'result_code=' + result,
-    )
+        'attempt_count=' + str(len(attempts)),
+    ]
+    for index, attempt in enumerate(attempts, start=1):
+        prefix = 'attempt_' + str(index) + '_'
+        lines.extend((
+            prefix + 'route=' + attempt['route'],
+            prefix + 'precheck_status=' + attempt['precheck_status'],
+            prefix + 'entry_click_attempted=' + ('yes' if attempt['entry_click_attempted'] else 'no'),
+            prefix + 'confirmation_click_attempted=' + ('yes' if attempt['confirmation_click_attempted'] else 'no'),
+            prefix + 'result_code=' + attempt['result_code'],
+        ))
     try:
         with open(summary_path, 'a', encoding='utf-8') as output:
             output.write('\n'.join(lines) + '\n')
@@ -138,13 +169,67 @@ def write_step_summary():
         print('STEP_SUMMARY_WRITE=FAILED', flush=True)
 
 
+def set_final_status(status):
+    global SUMMARY_FINAL_STATUS
+    SUMMARY_FINAL_STATUS = status if status in SUMMARY_STATUS_CODES else 'UNKNOWN'
+
+
+def route_attempt_record(server):
+    if server not in ALLOWED_SERVERS:
+        return None
+    return next((item for item in SUMMARY_ATTEMPTS if item.get('route') == server), None)
+
+
+def record_route_precheck(server, status):
+    """Create one safe record after a distinct allowlisted route has been read."""
+    if server not in ALLOWED_SERVERS:
+        return None
+    existing = route_attempt_record(server)
+    if existing is not None:
+        return existing
+    if len(SUMMARY_ATTEMPTS) >= 5:
+        return None
+    precheck = status if status in SUMMARY_STATUS_CODES else 'UNKNOWN'
+    result_code = {
+        'AVAILABLE': 'PRECHECK_AVAILABLE',
+        'SIGNED_IN': 'PRECHECK_SIGNED_IN',
+    }.get(precheck, 'PRECHECK_UNKNOWN')
+    record = {
+        'route': server,
+        'precheck_status': precheck,
+        'entry_click_attempted': False,
+        'confirmation_click_attempted': False,
+        'result_code': result_code,
+    }
+    SUMMARY_ATTEMPTS.append(record)
+    return record
+
+
 def record_route_attempt(server):
-    """Record a route only when its check-in entry tap is about to be attempted."""
-    if server not in ALLOWED_SERVERS or server in SUMMARY_ATTEMPTED_ROUTES:
+    """Mark an entry click only on the route whose verified entry is about to be tapped."""
+    record = route_attempt_record(server)
+    if record is None or record['entry_click_attempted']:
         return False
-    if len(SUMMARY_ATTEMPTED_ROUTES) >= 5:
+    record['entry_click_attempted'] = True
+    record['result_code'] = 'ENTRY_CLICK_ATTEMPTED'
+    return True
+
+
+def record_confirmation_attempt(server):
+    """Attach the single confirmation-click marker to its own route record."""
+    record = route_attempt_record(server)
+    if record is None or not record['entry_click_attempted'] or record['confirmation_click_attempted']:
         return False
-    SUMMARY_ATTEMPTED_ROUTES.append(server)
+    record['confirmation_click_attempted'] = True
+    record['result_code'] = 'CONFIRMATION_CLICK_ATTEMPTED'
+    return True
+
+
+def set_route_result(server, result_code):
+    record = route_attempt_record(server)
+    if record is None or result_code not in ATTEMPT_RESULT_CODES:
+        return False
+    record['result_code'] = result_code
     return True
 
 
@@ -1130,16 +1215,16 @@ def switch_server(target):
 
 
 def persistent_status_after_attempt(server, timeout=CHECKIN_TARGET_WAIT_TIMEOUT):
-    global SUMMARY_TODAY_STATUS
     ui = read_authenticated_account_screen(timeout=timeout)
     if ui is None:
-        SUMMARY_TODAY_STATUS = 'UNKNOWN'
+        set_final_status('UNKNOWN')
         return 'UNREAD', None
     evidence('04-persistent-account-status-' + server, ui, timeout=max(0.1, timeout))
     if not authenticated_account_screen(ui):
+        set_final_status('UNKNOWN')
         return 'UNREAD', ui
     status = account_status(ui)
-    SUMMARY_TODAY_STATUS = status if status in ('SIGNED_IN', 'AVAILABLE') else 'UNKNOWN'
+    set_final_status(status)
     if status == 'SIGNED_IN':
         print('PERSISTENT_STATUS=已签到', flush=True)
     elif status == 'AVAILABLE':
@@ -1186,7 +1271,7 @@ def retry_decision_after_network_error(server, ui=None, image_path=None, timeout
 
 def attempt_on_server(server, initial_ui):
     """Try one line once, polling semantic controls within one 90-second deadline."""
-    global ENTRY_CLICK_ATTEMPTED, CONFIRM_CLICK_ATTEMPTED, SUMMARY_TODAY_STATUS
+    global ENTRY_CLICK_ATTEMPTED, CONFIRM_CLICK_ATTEMPTED
     if CHECKIN_MODE != 'checkin':
         print('RESULT=STOP_MODE_NOT_CHECKIN_NO_CLICK', flush=True)
         return 1
@@ -1196,20 +1281,24 @@ def attempt_on_server(server, initial_ui):
     if not INITIAL_STATUS_AVAILABLE:
         print('RESULT=STOP_INITIAL_TODAY_STATUS_NOT_VERIFIED_NO_CLICK', flush=True)
         return 1
-    status = account_status(initial_ui)
-    if status == 'SIGNED_IN':
-        print('RESULT=ALREADY_CHECKED_IN', flush=True)
-        print('PERSISTENT_STATUS=已签到', flush=True)
-        return 0
-    if status != 'AVAILABLE':
-        print('INITIAL_STATUS=未知', flush=True)
-        print('RESULT=STOP_INITIAL_STATUS_UNKNOWN_NO_CLICK', flush=True)
-        return 1
     if server not in ALLOWED_SERVERS:
         print('RESULT=STOP_UNSUPPORTED_LINE_NO_CLICK', flush=True)
         return 1
     if server in ATTEMPTED_SERVERS:
         print('RESULT=STOP_DUPLICATE_LINE_BLOCKED', flush=True)
+        return 1
+    status = account_status(initial_ui)
+    record_route_precheck(server, status)
+    set_final_status(status)
+    if status == 'SIGNED_IN':
+        set_route_result(server, 'ALREADY_CHECKED_IN')
+        print('RESULT=ALREADY_CHECKED_IN', flush=True)
+        print('PERSISTENT_STATUS=已签到', flush=True)
+        return 0
+    if status != 'AVAILABLE':
+        set_route_result(server, 'PRECHECK_UNKNOWN')
+        print('INITIAL_STATUS=未知', flush=True)
+        print('RESULT=STOP_INITIAL_STATUS_UNKNOWN_NO_CLICK', flush=True)
         return 1
 
     deadline = time.monotonic() + CHECKIN_TARGET_WAIT_TIMEOUT
@@ -1236,8 +1325,8 @@ def attempt_on_server(server, initial_ui):
             print('RESULT=STOP_EXPECTED_ACCOUNT_NOT_VERIFIED_NO_CLICK', flush=True)
             return 1
         status = account_status(ui)
+        set_final_status(status)
         if status == 'SIGNED_IN':
-            SUMMARY_TODAY_STATUS = 'SIGNED_IN'
             print('PERSISTENT_STATUS=已签到', flush=True)
             return 0
         if status != 'AVAILABLE':
@@ -1268,7 +1357,9 @@ def attempt_on_server(server, initial_ui):
             if block_on_other_email(fresh_ui) or not authenticated_account_screen(fresh_ui):
                 print('RESULT=STOP_EXPECTED_ACCOUNT_NOT_VERIFIED_NO_CLICK', flush=True)
                 return 1
-            if account_status(fresh_ui) != 'AVAILABLE':
+            fresh_status = account_status(fresh_ui)
+            set_final_status(fresh_status)
+            if fresh_status != 'AVAILABLE':
                 ui = fresh_ui
                 continue
             fresh_entries = find_today_signin_target(fresh_ui)
@@ -1392,6 +1483,9 @@ def attempt_on_server(server, initial_ui):
                 continue
             if not AUTHENTICATED or not INITIAL_STATUS_AVAILABLE:
                 print('RESULT=STOP_ACCOUNT_OR_INITIAL_STATUS_NOT_VERIFIED_NO_CONFIRM_TAP', flush=True)
+                return 1
+            if not record_confirmation_attempt(server):
+                print('RESULT=STOP_ROUTE_CONFIRMATION_RECORD_FAILED_NO_TAP', flush=True)
                 return 1
             CONFIRM_CLICK_ATTEMPTED = True
             p.node_tap(next(iter(candidates.values())))
@@ -1602,7 +1696,8 @@ def login_expected_account_ocr(image_path):
 def main():
     global USERNAME, PASSWORD, AUTHENTICATED, EXPECTED_ACCOUNT_VERIFIED_THIS_RUN
     global LOGIN_USERNAME_VERIFIED_THIS_RUN, INITIAL_STATUS_AVAILABLE, IDENTITY_BLOCKED
-    global CHECKIN_MODE, SUMMARY_MODE, SUMMARY_IDENTITY_STATUS, SUMMARY_TODAY_STATUS
+    global CHECKIN_MODE, SUMMARY_MODE, SUMMARY_IDENTITY_STATUS
+    global SUMMARY_INITIAL_STATUS, SUMMARY_FINAL_STATUS
     global ENTRY_CLICK_ATTEMPTED, CONFIRM_CLICK_ATTEMPTED, SUMMARY_RESULT_CODE
     AUTHENTICATED = False
     EXPECTED_ACCOUNT_VERIFIED_THIS_RUN = False
@@ -1613,12 +1708,13 @@ def main():
     CHECKIN_MODE = 'checkin'
     SUMMARY_MODE = 'checkin'
     SUMMARY_IDENTITY_STATUS = 'UNKNOWN'
-    SUMMARY_TODAY_STATUS = 'NOT_READ'
-    SUMMARY_ATTEMPTED_ROUTES.clear()
+    SUMMARY_INITIAL_STATUS = 'NOT_READ'
+    SUMMARY_FINAL_STATUS = 'NOT_READ'
+    SUMMARY_ATTEMPTS.clear()
     ENTRY_CLICK_ATTEMPTED = False
     CONFIRM_CLICK_ATTEMPTED = False
     SUMMARY_RESULT_CODE = 'NOT_STARTED'
-    raw_mode = os.environ.get('CHECKIN_MODE', 'checkin')
+    raw_mode = os.environ.get('CHECKIN_MODE', '')
     if raw_mode not in ('checkin', 'verify'):
         CHECKIN_MODE = 'invalid'
         SUMMARY_MODE = 'invalid'
@@ -1667,7 +1763,8 @@ def main():
     if CHECKIN_MODE == 'checkin':
         evidence('01-initial', ui)
     initial_status = account_status(ui)
-    SUMMARY_TODAY_STATUS = initial_status if initial_status in ('SIGNED_IN', 'AVAILABLE') else 'UNKNOWN'
+    SUMMARY_INITIAL_STATUS = initial_status if initial_status in ('SIGNED_IN', 'AVAILABLE') else 'UNKNOWN'
+    set_final_status(initial_status)
     if initial_status == 'SIGNED_IN':
         SUMMARY_RESULT_CODE = 'ALREADY_CHECKED_IN'
         print('INITIAL_STATUS=已签到', flush=True)
@@ -1726,8 +1823,10 @@ def main():
             return 1
         # Read-only status is checked on each distinct line before any check-in tap.
         status = account_status(line_ui)
-        SUMMARY_TODAY_STATUS = status if status in ('SIGNED_IN', 'AVAILABLE') else 'UNKNOWN'
+        record_route_precheck(server, status)
+        set_final_status(status)
         if status == 'SIGNED_IN':
+            set_route_result(server, 'ALREADY_CHECKED_IN')
             SUMMARY_RESULT_CODE = 'ALREADY_CHECKED_IN'
             evidence('04-already-signed-' + server, line_ui)
             print('PERSISTENT_STATUS=已签到', flush=True)
@@ -1735,25 +1834,38 @@ def main():
             return 0
         if status != 'AVAILABLE':
             if network_io_error(line_ui):
+                set_route_result(server, 'NETWORK_IO_BEFORE_TAP')
                 print('NETWORK_IO_BEFORE_TAP=' + server, flush=True)
                 continue
+            set_route_result(server, 'PRECHECK_UNKNOWN')
             print('RESULT=STOP_LINE_STATUS_NOT_READABLE', flush=True)
             return 1
         print('READ_ONLY_PRECHECK=' + server + ':今日签到', flush=True)
         result = attempt_on_server(server, line_ui)
         if result == 0:
+            record = route_attempt_record(server)
+            if record is not None:
+                clicked = record['entry_click_attempted'] or record['confirmation_click_attempted']
+                set_route_result(
+                    server,
+                    'SIGNIN_SUCCESS_PERSISTENT' if clicked and SUMMARY_FINAL_STATUS == 'SIGNED_IN'
+                    else 'ALREADY_CHECKED_IN' if SUMMARY_FINAL_STATUS == 'SIGNED_IN'
+                    else 'CHECKIN_STOP',
+                )
             return 0
         if result == 'RETRY':
+            set_route_result(server, 'RETRY_NETWORK_IO')
             ui = read_authenticated_account_screen()
             if ui is None:
                 print('RESULT=STOP_ACCOUNT_SCREEN_NOT_REACHED_AFTER_NETWORK_IO', flush=True)
                 return 1
             continue
+        set_route_result(server, 'CHECKIN_STOP')
         return 1
 
     print('RESULT=STOP_ALL_LINES_EXHAUSTED_NETWORK_IO', flush=True)
     print('PERSISTENT_STATUS=未确认', flush=True)
-    SUMMARY_TODAY_STATUS = 'UNKNOWN'
+    set_final_status('UNKNOWN')
     SUMMARY_RESULT_CODE = 'STOP_NETWORK_IO_EXHAUSTED'
     return 1
 

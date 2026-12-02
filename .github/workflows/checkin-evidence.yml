@@ -4,12 +4,11 @@ on:
     inputs:
       mode:
         description: Execution mode
-        required: false
+        required: true
         type: choice
         options:
           - checkin
           - verify
-        default: checkin
 permissions:
   contents: read
 jobs:
@@ -46,7 +45,7 @@ jobs:
           NCAT_USERNAME: ${{ secrets.NCAT_USERNAME }}
           NCAT_PASSWORD: ${{ secrets.NCAT_PASSWORD }}
           EVIDENCE_DIR: checkin-evidence
-          CHECKIN_MODE: ${{ inputs.mode || 'checkin' }}
+          CHECKIN_MODE: ${{ inputs.mode }}
         run: |
           set +e
           python3 scripts/checkin-evidence.py > checkin-evidence/run.log 2>&1
