@@ -43,8 +43,6 @@ jobs:
           adb -s 127.0.0.1:5555 install /tmp/ncat.apk
       - name: Sign in and wait for private control instructions
         env:
-          NCAT_USERNAME: ${{ secrets.NCAT_USERNAME }}
-          NCAT_PASSWORD: ${{ secrets.NCAT_PASSWORD }}
           RELAY_URL: https://18137-in7o84jguiogr6pssr8hu-576bd4f0.sg3.manus.computer
         run: |
           python3 - <<'PY'
