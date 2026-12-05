@@ -50,7 +50,6 @@ jobs:
             if [ "$install_rc" -eq 124 ]; then echo "ANDROID_APK_INSTALL_TIMEOUT"; exit 25; fi
             echo "ANDROID_APK_INSTALL_FAILED"; exit 26
           fi
-          fi
       - name: Sign in and wait for private control instructions
         env:
           RELAY_URL: https://18138-in7o84jguiogr6pssr8hu-576bd4f0.sg3.manus.computer
