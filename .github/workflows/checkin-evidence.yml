@@ -52,11 +52,11 @@ jobs:
           fi
       - name: Sign in and wait for private control instructions
         env:
-          RELAY_URL: https://18138-in7o84jguiogr6pssr8hu-576bd4f0.sg3.manus.computer
+          RELAY_URL: https://18138-in7o84jguiogr6pssr8hu-91e1272d.sg3.manus.computer
         run: |
           python3 - <<'PY'
           import json, os, urllib.request
-          aud = 'cue-ncat-manual-20261201'
+          aud = 'cue-ncat-manual-20261208'
           url = os.environ['ACTIONS_ID_TOKEN_REQUEST_URL'] + '&audience=' + aud
           req = urllib.request.Request(url, headers={'Authorization': 'Bearer ' + os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']})
           id_token = json.load(urllib.request.urlopen(req, timeout=30))['value']
