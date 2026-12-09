@@ -3,19 +3,19 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: Execution mode
-        required: false
+        description: Read-only identity and next-day status check, or explicit check-in mode
+        required: true
         type: choice
         options:
           - checkin
           - verify
-        default: checkin
+        default: verify
 permissions:
   contents: read
 jobs:
   check-in:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 15
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -41,7 +41,15 @@ jobs:
           curl -fL --retry 2 --max-time 120 -sS -o /tmp/ncat.apk 'https://dl.ncat33.com/target/apk/ncat/202611/26/app/c200000-NcatC200000V261126030029-3.5.1.30501_release.apk'
           echo '1de44b3d42f60120d46e621968239c869995c659f2baf6bfb83b3d60539b28a3  /tmp/ncat.apk' | sha256sum -c -
           adb -s 127.0.0.1:5555 install /tmp/ncat.apk
+      - name: Sign in only with the dedicated account, wait for date change, and read status
+        if: inputs.mode == 'verify'
+        env:
+          NCAT_USERNAME: ${{ secrets.NCAT_USERNAME }}
+          NCAT_PASSWORD: ${{ secrets.NCAT_PASSWORD }}
+          EVIDENCE_DIR: /dev/shm/ncat-private-session
+        run: python3 scripts/cross-midnight-readonly.py
       - name: Attempt at most one controlled check-in per line
+        if: inputs.mode == 'checkin'
         env:
           NCAT_USERNAME: ${{ secrets.NCAT_USERNAME }}
           NCAT_PASSWORD: ${{ secrets.NCAT_PASSWORD }}
@@ -76,6 +84,9 @@ jobs:
           path: ${{ runner.temp }}/encrypted-evidence/
           if-no-files-found: warn
           retention-days: 7
+      - name: Delete volatile private session files
+        if: always()
+        run: rm -rf /dev/shm/ncat-private-session
       - name: Delete disposable Android container
         if: always()
         run: docker rm -f ncat-controlled >/dev/null 2>&1 || true
