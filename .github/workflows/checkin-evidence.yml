@@ -35,7 +35,6 @@ jobs:
         env:
           NCAT_USERNAME: ${{ secrets.NCAT_USERNAME }}
           NCAT_PASSWORD: ${{ secrets.NCAT_PASSWORD }}
-          CHECKIN_MODE: ${{ inputs.mode || 'verify' }}
         with:
           api-level: 30
           target: google_apis
@@ -44,18 +43,24 @@ jobs:
           emulator-options: -no-window -no-snapshot -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
           script: |
             set -euo pipefail
+            mode='${{ github.event.inputs.mode }}'
+            if [[ -z "$mode" ]]; then mode='${{ inputs.mode }}'; fi
+            if [[ -z "$mode" ]]; then mode=verify; fi
+            if [[ "$mode" != verify && "$mode" != checkin ]]; then echo 'MODE_SELECTED=INVALID'; exit 2; fi
+            echo "MODE_SELECTED=$mode"
             export ANDROID_SERIAL=emulator-5554
             adb -s "$ANDROID_SERIAL" shell setprop persist.sys.timezone Asia/Kuala_Lumpur
             adb -s "$ANDROID_SERIAL" shell settings put global time_zone Asia/Kuala_Lumpur
             adb -s "$ANDROID_SERIAL" shell wm size 720x1280
             adb -s "$ANDROID_SERIAL" shell wm density 320
             adb -s "$ANDROID_SERIAL" install /tmp/ncat.apk
-            if [[ "$CHECKIN_MODE" == verify ]]; then
+            if [[ "$mode" == verify ]]; then
               export EVIDENCE_DIR=/dev/shm/ncat-private-session
               python3 scripts/cross-midnight-readonly.py
-            elif [[ "$CHECKIN_MODE" == checkin ]]; then
+            elif [[ "$mode" == checkin ]]; then
               set +e
               export EVIDENCE_DIR=checkin-evidence
+              export CHECKIN_MODE=checkin
               python3 scripts/checkin-evidence.py > checkin-evidence/run.log 2>&1
               result=$?
               final=$(grep '^RESULT=' checkin-evidence/run.log | tail -n 1 | cut -d= -f2-)

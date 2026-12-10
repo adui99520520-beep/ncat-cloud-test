@@ -129,12 +129,10 @@ def main():
 
         module.AUTHENTICATED = True
         module.EXPECTED_ACCOUNT_VERIFIED_THIS_RUN = True
-        pre_midnight_date = datetime.now(TZ).date()
-        target = datetime.combine(pre_midnight_date + timedelta(days=1), TARGET_STATUS_TIME, TZ)
-        if datetime.now(TZ) >= target:
-            emit('SESSION_BLOCKER', 'MIDNIGHT_WINDOW_MISSED')
-            emit('TODAY_STATUS', 'NOT_READ')
-            return 1
+        current_time = datetime.now(TZ)
+        current_date = current_time.date()
+        target_date = current_date + timedelta(days=1) if current_time.hour >= 23 else current_date
+        target = datetime.combine(target_date, TARGET_STATUS_TIME, TZ)
         while datetime.now(TZ) < target:
             time.sleep(min(20, max(1, (target - datetime.now(TZ)).total_seconds())))
 
