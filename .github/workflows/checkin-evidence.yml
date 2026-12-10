@@ -1,4 +1,4 @@
-name: One-time private Android session (x86 redroid bridge)
+name: One-time private Android session (native ARM64-only redroid)
 on:
   workflow_dispatch:
     inputs:
@@ -15,17 +15,17 @@ permissions:
   id-token: write
 jobs:
   android-session:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: Start x86 redroid with native bridge and private control
+      - name: Start native ARM64-only redroid and private control
         env:
           ANDROID_SERIAL: 127.0.0.1:5555
-          RELAY_URL: https://18139-in7o84jguiogr6pssr8hu-56ac0975.sg3.manus.computer
+          RELAY_URL: https://18141-in7o84jguiogr6pssr8hu-56ac0975.sg3.manus.computer
         run: bash scripts/redroid-x86-session.sh
       - name: Delete temporary container
         if: always()
-        run: docker rm -f ncat-x86 >/dev/null 2>&1 || true
+        run: docker rm -f ncat-arm64 >/dev/null 2>&1 || true

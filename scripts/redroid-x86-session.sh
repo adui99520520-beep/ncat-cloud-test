@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 DEVICE="${ANDROID_SERIAL:-127.0.0.1:5555}"
-echo "THIRD_ROUTE=x86_redroid_native_bridge"
+echo "THIRD_ROUTE=native_arm64_only_redroid"
 uname -m
 if ! sudo modprobe binder_linux devices="binder,hwbinder,vndbinder"; then
   sudo apt-get update -qq
@@ -13,9 +13,9 @@ if ! command -v adb >/dev/null; then
   sudo apt-get update -qq
   sudo apt-get install -y adb
 fi
-docker run -d --rm --privileged --name ncat-x86 -p 127.0.0.1:5555:5555 redroid/redroid@sha256:52332b2d74f337982d5ac281a8020ec297fb1ea05cbdcdaaa9c19a2065ae1adc androidboot.use_memfd=1 androidboot.redroid_gpu_mode=guest
+docker run -d --rm --privileged --name ncat-arm64 -p 127.0.0.1:5555:5555 redroid/redroid@sha256:3c7f9450188226bf8042c0159b9b38abe2106f1ceb0dfa45fae1cbc6409cd9bb androidboot.use_memfd=1 androidboot.redroid_gpu_mode=guest
 ready=0
-for n in $(seq 1 90); do
+for n in $(seq 1 120); do
   adb connect 127.0.0.1:5555 >/dev/null 2>&1 || true
   boot=$(timeout 5s adb -s "$DEVICE" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)
   if [ "$boot" = 1 ]; then ready=1; break; fi
@@ -23,9 +23,9 @@ for n in $(seq 1 90); do
   sleep 3
 done
 if [ "$ready" != 1 ]; then
-  echo 'THIRD_ANDROID_BOOT_TIMEOUT'
-  docker inspect ncat-x86 --format 'CONTAINER_STATE={{.State.Status}} EXIT_CODE={{.State.ExitCode}}' 2>/dev/null || true
-  docker logs --tail 60 ncat-x86 2>&1 || true
+  echo 'FOURTH_ANDROID_BOOT_TIMEOUT'
+  docker inspect ncat-arm64 --format 'CONTAINER_STATE={{.State.Status}} EXIT_CODE={{.State.ExitCode}}' 2>/dev/null || true
+  docker logs --tail 60 ncat-arm64 2>&1 || true
   exit 23
 fi
 echo 'ANDROID_BOOT_OK'
