@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Read-only account-state probe; never submits credentials or check-in controls."""
+import os
 import re
 import shlex
 import subprocess
@@ -7,7 +8,7 @@ import sys
 import time
 import xml.etree.ElementTree as ET
 
-DEVICE = '127.0.0.1:5555'
+DEVICE = os.environ.get('ANDROID_SERIAL', '127.0.0.1:5555')
 PKG = 'com.ncatC200000V261126.T030029'
 GUEST_MARKERS = ('尚未登陆', '尚未登录', '请登录', '请登陆', '点击登录', '点击登陆', '登录/注册', '登陆/注册')
 SUCCESS_MARKERS = ('签到成功', '今日已签到', '已经签到', '已签到', '签到完成')
