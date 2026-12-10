@@ -1,10 +1,10 @@
-name: One-time private Android session (x86 fallback)
+name: One-time private Android session (x86 redroid bridge)
 on:
   workflow_dispatch:
     inputs:
       mode:
         description: Manual session
-        required: false
+        required: true
         type: choice
         options:
           - verify
@@ -15,23 +15,17 @@ permissions:
   id-token: write
 jobs:
   android-session:
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: Boot x86 Android and wait for private control instructions
-        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+      - name: Start x86 redroid with native bridge and private control
         env:
-          ANDROID_SERIAL: emulator-5554
-          RELAY_URL: https://18138-in7o84jguiogr6pssr8hu-56ac0975.sg3.manus.computer
-        with:
-          api-level: 30
-          target: google_apis
-          arch: x86_64
-          emulator-port: 5554
-          emulator-boot-timeout: 600
-          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -no-snapshot
-          disable-animations: true
-          script: bash scripts/session-runner.sh
+          ANDROID_SERIAL: 127.0.0.1:5555
+          RELAY_URL: https://18139-in7o84jguiogr6pssr8hu-56ac0975.sg3.manus.computer
+        run: bash scripts/redroid-x86-session.sh
+      - name: Delete temporary container
+        if: always()
+        run: docker rm -f ncat-x86 >/dev/null 2>&1 || true
