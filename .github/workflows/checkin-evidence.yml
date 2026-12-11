@@ -1,15 +1,6 @@
-name: One-time check-in with encrypted evidence
+name: One-time read-only App fallback session
 on:
   workflow_dispatch:
-    inputs:
-      mode:
-        description: Read-only identity and next-day status check, or explicit check-in mode
-        required: true
-        type: choice
-        options:
-          - checkin
-          - verify
-        default: verify
 permissions:
   contents: read
 jobs:
@@ -30,49 +21,28 @@ jobs:
           sudo apt-get install -y adb python3-pil tesseract-ocr tesseract-ocr-chi-sim
           curl -fL --retry 2 --max-time 120 -sS -o /tmp/ncat.apk 'https://dl.ncat33.com/target/apk/ncat/202611/26/app/c200000-NcatC200000V261126030029-3.5.1.30501_release.apk'
           echo '1de44b3d42f60120d46e621968239c869995c659f2baf6bfb83b3d60539b28a3  /tmp/ncat.apk' | sha256sum -c -
-      - name: Boot alternate ARM64 Android Emulator and run requested mode
+      - name: Boot x86_64 Android Emulator and run read-only verification
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # pinned action
         env:
           NCAT_USERNAME: ${{ secrets.NCAT_USERNAME }}
           NCAT_PASSWORD: ${{ secrets.NCAT_PASSWORD }}
         with:
-          api-level: 30
+          api-level: 35
           target: google_apis
-          arch: arm64-v8a
-          emulator-boot-timeout: 900
+          arch: x86_64
+          emulator-boot-timeout: 600
           emulator-options: -no-window -no-snapshot -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
           script: |
             set -euo pipefail
-            mode='${{ github.event.inputs.mode }}'
-            if [[ -z "$mode" ]]; then mode='${{ inputs.mode }}'; fi
-            if [[ -z "$mode" ]]; then mode=verify; fi
-            if [[ "$mode" != verify && "$mode" != checkin ]]; then echo 'MODE_SELECTED=INVALID'; exit 2; fi
-            echo "MODE_SELECTED=$mode"
+            echo 'MODE_SELECTED=verify'
             export ANDROID_SERIAL=emulator-5554
             adb -s "$ANDROID_SERIAL" shell setprop persist.sys.timezone Asia/Kuala_Lumpur
             adb -s "$ANDROID_SERIAL" shell settings put global time_zone Asia/Kuala_Lumpur
             adb -s "$ANDROID_SERIAL" shell wm size 720x1280
             adb -s "$ANDROID_SERIAL" shell wm density 320
             adb -s "$ANDROID_SERIAL" install /tmp/ncat.apk
-            if [[ "$mode" == verify ]]; then
-              export EVIDENCE_DIR=/dev/shm/ncat-private-session
-              python3 scripts/cross-midnight-readonly.py
-            elif [[ "$mode" == checkin ]]; then
-              set +e
-              export EVIDENCE_DIR=checkin-evidence
-              export CHECKIN_MODE=checkin
-              python3 scripts/checkin-evidence.py > checkin-evidence/run.log 2>&1
-              result=$?
-              final=$(grep '^RESULT=' checkin-evidence/run.log | tail -n 1 | cut -d= -f2-)
-              if [[ ! "$final" =~ ^(ALREADY_CHECKED_IN|VERIFY_STATUS_AVAILABLE|SIGNIN_SUCCESS_PERSISTENT|STOP_[A-Za-z0-9_-]+)$ ]]; then
-                final=STOP_NO_SAFE_RESULT
-              fi
-              echo "CHECKIN_RESULT=$final"
-              exit "$result"
-            else
-              echo 'CHECKIN_RESULT=STOP_INVALID_MODE'
-              exit 2
-            fi
+            export EVIDENCE_DIR=/dev/shm/ncat-private-session
+            python3 scripts/cross-midnight-readonly.py
       - name: Encrypt evidence before upload
         if: always()
         run: |
