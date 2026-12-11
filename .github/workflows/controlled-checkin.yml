@@ -39,7 +39,13 @@ jobs:
           script: |
             set -euo pipefail
             export ANDROID_SERIAL=emulator-5554
+            adb -s "$ANDROID_SERIAL" root
+            adb -s "$ANDROID_SERIAL" wait-for-device
+            uid=$(adb -s "$ANDROID_SERIAL" shell id -u | tr -d '\r')
+            echo "DEVICE_ADB_UID=$uid"
+            test "$uid" = '0'
             adb -s "$ANDROID_SERIAL" shell settings put global auto_time_zone 0
+            adb -s "$ANDROID_SERIAL" shell setprop persist.sys.timezone Asia/Kuala_Lumpur
             adb -s "$ANDROID_SERIAL" shell cmd alarm set-timezone Asia/Kuala_Lumpur
             adb -s "$ANDROID_SERIAL" shell settings put global time_zone Asia/Kuala_Lumpur
             tz_id=$(adb -s "$ANDROID_SERIAL" shell getprop persist.sys.timezone | tr -d '\r')
