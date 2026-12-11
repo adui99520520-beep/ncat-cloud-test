@@ -1,6 +1,12 @@
 name: Controlled Android check-in (isolated fallback)
 on:
   workflow_dispatch:
+    inputs:
+      skip_servers:
+        description: Comma-separated servers already attempted today
+        required: false
+        type: string
+        default: ''
 permissions:
   contents: read
 jobs:
@@ -23,6 +29,7 @@ jobs:
         env:
           NCAT_USERNAME: ${{ secrets.NCAT_USERNAME }}
           NCAT_PASSWORD: ${{ secrets.NCAT_PASSWORD }}
+          NCAT_SKIP_SERVERS: ${{ inputs.skip_servers }}
         with:
           api-level: 35
           target: google_apis

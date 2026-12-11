@@ -68,6 +68,7 @@ LOGIN_ACCOUNT_TAP_POINT = (360, 295)
 LOGIN_PASSWORD_TAP_POINT = (360, 418)
 # Use the explicitly requested priority; visit each supported line at most once.
 PREFERRED_SERVERS = ('精品3', '精品1', '精品2', '优化1', '精品5')
+SKIP_SERVERS = set()
 USERNAME = ''
 PASSWORD = ''
 AUTHENTICATED = False
@@ -88,6 +89,7 @@ SUMMARY_RESULT_CODE = 'NOT_STARTED'
 SUMMARY_RESULT_CODES = frozenset((
     'NOT_STARTED', 'STOP_INVALID_MODE', 'STOP_ACCOUNT_CONFIG',
     'STOP_IDENTITY_UNVERIFIED', 'STOP_VERIFICATION_REQUIRED', 'STOP_APP_UI_UNKNOWN', 'STOP_STATUS_UNKNOWN',
+    'STOP_INVALID_ROUTE_EXCLUSION', 'STOP_NO_UNTRIED_ROUTES',
     'ALREADY_CHECKED_IN', 'VERIFY_STATUS_AVAILABLE', 'CHECKIN_IN_PROGRESS',
     'CHECKIN_COMPLETE', 'CHECKIN_STOP', 'STOP_ERROR', 'STOP_NETWORK_IO_EXHAUSTED',
 ))
@@ -1033,7 +1035,7 @@ def go_back_to_account():
 def server_order(current):
     if current not in ALLOWED_SERVERS:
         return []
-    return list(PREFERRED_SERVERS)
+    return [server for server in PREFERRED_SERVERS if server not in SKIP_SERVERS]
 
 
 def switch_server(target):
@@ -1604,6 +1606,7 @@ def main():
     global LOGIN_USERNAME_VERIFIED_THIS_RUN, INITIAL_STATUS_AVAILABLE, IDENTITY_BLOCKED
     global CHECKIN_MODE, SUMMARY_MODE, SUMMARY_IDENTITY_STATUS, SUMMARY_TODAY_STATUS
     global ENTRY_CLICK_ATTEMPTED, CONFIRM_CLICK_ATTEMPTED, SUMMARY_RESULT_CODE
+    global SKIP_SERVERS
     AUTHENTICATED = False
     EXPECTED_ACCOUNT_VERIFIED_THIS_RUN = False
     LOGIN_USERNAME_VERIFIED_THIS_RUN = False
@@ -1627,6 +1630,13 @@ def main():
         return 1
     CHECKIN_MODE = raw_mode
     SUMMARY_MODE = raw_mode
+    raw_skip = os.environ.get('NCAT_SKIP_SERVERS', '')
+    skip_servers = [item.strip() for item in raw_skip.split(',') if item.strip()]
+    if len(skip_servers) != len(set(skip_servers)) or any(server not in ALLOWED_SERVERS for server in skip_servers):
+        SUMMARY_RESULT_CODE = 'STOP_INVALID_ROUTE_EXCLUSION'
+        print('RESULT=STOP_INVALID_ROUTE_EXCLUSION_NO_CLICK', flush=True)
+        return 1
+    SKIP_SERVERS = set(skip_servers)
     USERNAME = os.environ.get('NCAT_USERNAME', '')
     PASSWORD = os.environ.get('NCAT_PASSWORD', '')
     username_hash = hashlib.sha256(USERNAME.casefold().encode('utf-8')).hexdigest()
@@ -1700,7 +1710,13 @@ def main():
         print('RESULT=STOP_ACCOUNT_SCREEN_NOT_REACHED', flush=True)
         return 1
 
-    for index, server in enumerate(server_order(current_server)):
+    routes = server_order(current_server)
+    if not routes:
+        SUMMARY_RESULT_CODE = 'STOP_NO_UNTRIED_ROUTES'
+        print('RESULT=STOP_NO_UNTRIED_ROUTES_NO_CLICK', flush=True)
+        return 1
+
+    for index, server in enumerate(routes):
         if server in ATTEMPTED_SERVERS:
             print('RESULT=STOP_DUPLICATE_LINE_BLOCKED', flush=True)
             return 1
