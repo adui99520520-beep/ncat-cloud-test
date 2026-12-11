@@ -36,8 +36,10 @@ jobs:
             set -euo pipefail
             echo 'MODE_SELECTED=verify'
             export ANDROID_SERIAL=emulator-5554
-            adb -s "$ANDROID_SERIAL" shell setprop persist.sys.timezone Asia/Kuala_Lumpur
+            adb -s "$ANDROID_SERIAL" shell settings put global auto_time_zone 0
+            adb -s "$ANDROID_SERIAL" shell cmd alarm set-timezone Asia/Kuala_Lumpur
             adb -s "$ANDROID_SERIAL" shell settings put global time_zone Asia/Kuala_Lumpur
+            test "$(adb -s "$ANDROID_SERIAL" shell date +%z | tr -d '\r')" = '+0800'
             adb -s "$ANDROID_SERIAL" shell wm size 720x1280
             adb -s "$ANDROID_SERIAL" shell wm density 320
             adb -s "$ANDROID_SERIAL" install /tmp/ncat.apk
