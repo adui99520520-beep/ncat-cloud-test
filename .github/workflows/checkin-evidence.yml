@@ -38,16 +38,12 @@ jobs:
             export ANDROID_SERIAL=emulator-5554
             adb -s "$ANDROID_SERIAL" root
             adb -s "$ANDROID_SERIAL" wait-for-device
-            uid=$(adb -s "$ANDROID_SERIAL" shell id -u | tr -d '\r')
-            echo "DEVICE_ADB_UID=$uid"
-            test "$uid" = '0'
+            uid=$(adb -s "$ANDROID_SERIAL" shell id -u | tr -d '\r'); echo "DEVICE_ADB_UID=$uid"; test "$uid" = '0'
             adb -s "$ANDROID_SERIAL" shell settings put global auto_time_zone 0
             adb -s "$ANDROID_SERIAL" shell setprop persist.sys.timezone Asia/Kuala_Lumpur
             adb -s "$ANDROID_SERIAL" shell cmd alarm set-timezone Asia/Kuala_Lumpur
             adb -s "$ANDROID_SERIAL" shell settings put global time_zone Asia/Kuala_Lumpur
-            tz_id=$(adb -s "$ANDROID_SERIAL" shell getprop persist.sys.timezone | tr -d '\r')
-            echo "DEVICE_TZ_ID=$tz_id"
-            test "$tz_id" = 'Asia/Kuala_Lumpur'
+            tz_id=$(adb -s "$ANDROID_SERIAL" shell getprop persist.sys.timezone | tr -d '\r'); echo "DEVICE_TZ_ID=$tz_id"; test "$tz_id" = 'Asia/Kuala_Lumpur'
             adb -s "$ANDROID_SERIAL" shell wm size 720x1280
             adb -s "$ANDROID_SERIAL" shell wm density 320
             adb -s "$ANDROID_SERIAL" install /tmp/ncat.apk
