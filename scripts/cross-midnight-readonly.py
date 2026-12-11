@@ -27,6 +27,8 @@ def emit(key, value):
             'MIDNIGHT_WINDOW_MISSED', 'NEW_DAY_IDENTITY_UNKNOWN', 'NEW_DAY_STATUS_UNKNOWN',
             'ERROR',
         },
+        'SESSION_ERROR_PHASE': {'APP_START', 'INITIAL_UI', 'LOGIN', 'IDENTITY', 'MIDNIGHT_WAIT', 'APP_REFRESH', 'NEW_DAY_UI', 'NEW_DAY_STATUS'},
+        'SESSION_ERROR_TYPE': {'RuntimeError', 'TimeoutExpired', 'CalledProcessError', 'OSError', 'ValueError', 'TypeError', 'OTHER'},
         'NEW_DAY_IDENTITY': {'VERIFIED_EXPECTED', 'OTHER_ACCOUNT', 'UNVERIFIED', 'UNKNOWN'},
         'TODAY_STATUS': {'SIGNED_IN', 'AVAILABLE', 'UNKNOWN', 'NOT_READ'},
     }
@@ -108,13 +110,17 @@ def main():
     module.wait_for_account_ui = lambda timeout=90, post_login=False: safe_wait_for_account_ui(module, timeout)
 
     captured = io.StringIO()
+    phase = 'APP_START'
     try:
         with contextlib.redirect_stdout(captured), contextlib.redirect_stderr(captured):
             module.p.adb('shell', 'am', 'start', '-n', module.PKG + '/com.salmon.film.main.ui.SplashActivity')
             time.sleep(30)
+            phase = 'INITIAL_UI'
             ui, state = safe_wait_for_account_ui(module, timeout=90)
             if state in ('LOGIN_FORM', 'LOGIN_FORM_OCR', 'LOGGED_OUT'):
+                phase = 'LOGIN'
                 ui, state = module.login_expected_account(ui, state)
+            phase = 'IDENTITY'
             identity = classify_identity(module, ui, state)
         emit('SESSION_IDENTITY', identity)
         if identity != 'VERIFIED_EXPECTED':
@@ -129,6 +135,7 @@ def main():
 
         module.AUTHENTICATED = True
         module.EXPECTED_ACCOUNT_VERIFIED_THIS_RUN = True
+        phase = 'MIDNIGHT_WAIT'
         current_time = datetime.now(TZ)
         current_date = current_time.date()
         target_date = current_date + timedelta(days=1) if current_time.hour >= 23 else current_date
@@ -137,13 +144,16 @@ def main():
             time.sleep(min(20, max(1, (target - datetime.now(TZ)).total_seconds())))
 
         # Refresh the app only after the local date changes, then re-verify identity before reading status.
+        phase = 'APP_REFRESH'
         with contextlib.redirect_stdout(captured), contextlib.redirect_stderr(captured):
             module.p.adb('shell', 'am', 'force-stop', module.PKG)
             time.sleep(2)
             module.p.adb('shell', 'am', 'start', '-n', module.PKG + '/com.salmon.film.main.ui.SplashActivity')
             time.sleep(20)
+            phase = 'NEW_DAY_UI'
             ui, state = safe_wait_for_account_ui(module, timeout=90)
             new_identity = classify_identity(module, ui, state)
+            phase = 'NEW_DAY_STATUS'
             if new_identity == 'VERIFIED_EXPECTED' and ui is not None and module.authenticated_account_screen(ui):
                 status = module.account_status(ui)
             else:
@@ -164,6 +174,9 @@ def main():
     except Exception as exc:
         # Exception messages are intentionally suppressed to prevent account or page data from entering logs.
         emit('SESSION_BLOCKER', 'ERROR')
+        emit('SESSION_ERROR_PHASE', phase)
+        error_type = type(exc).__name__
+        emit('SESSION_ERROR_TYPE', error_type if error_type in {'RuntimeError', 'TimeoutExpired', 'CalledProcessError', 'OSError', 'ValueError', 'TypeError'} else 'OTHER')
         if 'SESSION_IDENTITY' not in captured.getvalue():
             emit('SESSION_IDENTITY', 'UNKNOWN')
         emit('TODAY_STATUS', 'UNKNOWN')
