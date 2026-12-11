@@ -48,7 +48,7 @@ jobs:
             adb -s "$ANDROID_SERIAL" shell wm density 320
             adb -s "$ANDROID_SERIAL" install /tmp/ncat.apk
             export EVIDENCE_DIR=/dev/shm/ncat-private-session
-            python3 scripts/cross-midnight-readonly.py
+            ANDROID_SERIAL=emulator-5554 EVIDENCE_DIR=/dev/shm/ncat-private-session python3 scripts/cross-midnight-readonly.py
       - name: Encrypt evidence before upload
         if: always()
         run: |

@@ -54,7 +54,7 @@ jobs:
             export CHECKIN_MODE=checkin
             mkdir -p "$EVIDENCE_DIR"
             set +e
-            python3 scripts/checkin-evidence.py > "$EVIDENCE_DIR/private-run.log" 2>&1
+            ANDROID_SERIAL=emulator-5554 EVIDENCE_DIR=/dev/shm/ncat-private-session CHECKIN_MODE=checkin python3 scripts/checkin-evidence.py > "$EVIDENCE_DIR/private-run.log" 2>&1
             result=$?
             set -e
             cat "$GITHUB_STEP_SUMMARY"
