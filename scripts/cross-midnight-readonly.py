@@ -113,7 +113,7 @@ def main():
     phase = 'APP_START'
     try:
         with contextlib.redirect_stdout(captured), contextlib.redirect_stderr(captured):
-            module.p.adb('shell', 'am', 'start', '-n', module.PKG + '/com.salmon.film.main.ui.SplashActivity')
+            module.p.adb('shell', 'am', 'start', '-n', module.p.PKG + '/com.salmon.film.main.ui.SplashActivity')
             time.sleep(30)
             phase = 'INITIAL_UI'
             ui, state = safe_wait_for_account_ui(module, timeout=90)
@@ -146,9 +146,9 @@ def main():
         # Refresh the app only after the local date changes, then re-verify identity before reading status.
         phase = 'APP_REFRESH'
         with contextlib.redirect_stdout(captured), contextlib.redirect_stderr(captured):
-            module.p.adb('shell', 'am', 'force-stop', module.PKG)
+            module.p.adb('shell', 'am', 'force-stop', module.p.PKG)
             time.sleep(2)
-            module.p.adb('shell', 'am', 'start', '-n', module.PKG + '/com.salmon.film.main.ui.SplashActivity')
+            module.p.adb('shell', 'am', 'start', '-n', module.p.PKG + '/com.salmon.film.main.ui.SplashActivity')
             time.sleep(20)
             phase = 'NEW_DAY_UI'
             ui, state = safe_wait_for_account_ui(module, timeout=90)
