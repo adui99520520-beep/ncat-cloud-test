@@ -31,14 +31,11 @@ jobs:
           target: google_apis
           arch: x86_64
           emulator-boot-timeout: 600
-          emulator-options: -no-window -no-snapshot -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          emulator-options: -no-window -no-snapshot -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -timezone Asia/Kuala_Lumpur
           script: |
             set -euo pipefail
             echo 'MODE_SELECTED=verify'
             export ANDROID_SERIAL=emulator-5554
-            adb -s "$ANDROID_SERIAL" shell settings put global auto_time_zone 0
-            adb -s "$ANDROID_SERIAL" shell cmd alarm set-timezone Asia/Kuala_Lumpur
-            adb -s "$ANDROID_SERIAL" shell settings put global time_zone Asia/Kuala_Lumpur
             test "$(adb -s "$ANDROID_SERIAL" shell date +%z | tr -d '\r')" = '+0800'
             adb -s "$ANDROID_SERIAL" shell wm size 720x1280
             adb -s "$ANDROID_SERIAL" shell wm density 320
