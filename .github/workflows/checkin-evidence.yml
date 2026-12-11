@@ -24,7 +24,7 @@ jobs:
       - name: Start native ARM64-only redroid and private control
         env:
           ANDROID_SERIAL: 127.0.0.1:5555
-          RELAY_URL: https://18141-in7o84jguiogr6pssr8hu-56ac0975.sg3.manus.computer
+          RELAY_URL: https://18141-in7o84jguiogr6pssr8hu-bc4ed204.sg3.manus.computer
         run: bash scripts/redroid-x86-session.sh
       - name: Delete temporary container
         if: always()
