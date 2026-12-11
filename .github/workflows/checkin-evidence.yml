@@ -50,10 +50,10 @@ jobs:
         run: |
           set -euo pipefail
           trap 'rm -rf checkin-evidence "$RUNNER_TEMP/evidence-password" /dev/shm/ncat-private-session' EXIT
-          if [ -d checkin-evidence ] && [ -n "$(ls -A checkin-evidence)" ]; then
+          if [ -d /dev/shm/ncat-private-session ] && [ -n "$(ls -A /dev/shm/ncat-private-session)" ]; then
             mkdir -p "$RUNNER_TEMP/encrypted-evidence"
             openssl rand -hex 32 > "$RUNNER_TEMP/evidence-password"
-            tar -czf - checkin-evidence | openssl enc -aes-256-cbc -salt -pbkdf2 -iter 200000 -pass file:"$RUNNER_TEMP/evidence-password" -out "$RUNNER_TEMP/encrypted-evidence/evidence.tar.gz.enc"
+            tar -czf - -C /dev/shm ncat-private-session | openssl enc -aes-256-cbc -salt -pbkdf2 -iter 200000 -pass file:"$RUNNER_TEMP/evidence-password" -out "$RUNNER_TEMP/encrypted-evidence/evidence.tar.gz.enc"
             openssl pkeyutl -encrypt -pubin -inkey scripts/evidence-public.pem -in "$RUNNER_TEMP/evidence-password" -out "$RUNNER_TEMP/encrypted-evidence/password.enc" -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256
           fi
       - name: Upload encrypted evidence
