@@ -66,6 +66,16 @@ jobs:
           fi
           echo "CHECKIN_RESULT=$final"
           exit "$result"
+      - name: Request bound OIDC token
+        if: inputs.mode == 'interactive'
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        env:
+          RELAY_AUD: cue-ncat-manual-20261220
+        with:
+          script: |
+            const fs = require('fs');
+            const idToken = await core.getIDToken(process.env.RELAY_AUD);
+            fs.writeFileSync(`${process.env.RUNNER_TEMP}/oidc-token`, idToken, { mode: 0o600 });
       - name: Connect to the private manual session
         if: inputs.mode == 'interactive'
         env:
@@ -75,15 +85,16 @@ jobs:
           RELAY_AUD: cue-ncat-manual-20261220
         run: |
           set -euo pipefail
-          oidc_json="$RUNNER_TEMP/oidc-response.json"
+          id_token_file="$RUNNER_TEMP/oidc-token"
           bootstrap_json="$RUNNER_TEMP/relay-bootstrap.json"
           bootstrap_result="$RUNNER_TEMP/relay-bootstrap-result.json"
-          curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \\
-            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${RELAY_AUD}" -o "$oidc_json"
-          python3 - "$oidc_json" "$bootstrap_json" <<'PY'
+          test -s "$id_token_file"
+          python3 - "$id_token_file" "$bootstrap_json" <<'PY'
           import json, os, sys
           with open(sys.argv[1], encoding='utf-8') as f:
-              value = json.load(f)['value']
+              value = f.read().strip()
+          if not value:
+              raise SystemExit('OIDC_TOKEN_EMPTY')
           with open(sys.argv[2], 'w', encoding='utf-8') as f:
               json.dump({'id_token': value}, f)
           os.chmod(sys.argv[2], 0o600)
