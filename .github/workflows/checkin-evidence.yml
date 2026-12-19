@@ -9,13 +9,15 @@ on:
         options:
           - checkin
           - verify
+          - interactive
         default: checkin
 permissions:
   contents: read
+  id-token: write
 jobs:
   check-in:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -31,17 +33,24 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y adb python3-pil tesseract-ocr tesseract-ocr-chi-sim
           docker run -d --rm --privileged --name ncat-controlled -p 127.0.0.1:5555:5555 redroid/redroid@sha256:52332b2d74f337982d5ac281a8020ec297fb1ea05cbdcdaaa9c19a2065ae1adc androidboot.use_memfd=1 androidboot.redroid_gpu_mode=guest
-          for n in $(seq 1 90); do
-            adb connect 127.0.0.1:5555 >/dev/null 2>&1 || true
-            if [ "$(adb -s 127.0.0.1:5555 shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]; then break; fi
+          boot_deadline=$((SECONDS + 420))
+          boot_ready=0
+          while (( SECONDS < boot_deadline )); do
+            timeout 5s adb connect 127.0.0.1:5555 >/dev/null 2>&1 || true
+            if [ "$(timeout 5s adb -s 127.0.0.1:5555 shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]; then
+              boot_ready=1
+              break
+            fi
             sleep 3
           done
+          test "$boot_ready" = 1
           test "$(adb -s 127.0.0.1:5555 shell getprop sys.boot_completed | tr -d '\r')" = 1
           adb -s 127.0.0.1:5555 shell setprop persist.sys.timezone Asia/Kuala_Lumpur
           curl -fL --retry 2 --max-time 120 -sS -o /tmp/ncat.apk 'https://dl.ncat33.com/target/apk/ncat/202611/26/app/c200000-NcatC200000V261126030029-3.5.1.30501_release.apk'
           echo '1de44b3d42f60120d46e621968239c869995c659f2baf6bfb83b3d60539b28a3  /tmp/ncat.apk' | sha256sum -c -
           adb -s 127.0.0.1:5555 install /tmp/ncat.apk
       - name: Attempt at most one controlled check-in per line
+        if: inputs.mode != 'interactive'
         env:
           NCAT_USERNAME: ${{ secrets.NCAT_USERNAME }}
           NCAT_PASSWORD: ${{ secrets.NCAT_PASSWORD }}
@@ -57,6 +66,50 @@ jobs:
           fi
           echo "CHECKIN_RESULT=$final"
           exit "$result"
+      - name: Connect to the private manual session
+        if: inputs.mode == 'interactive'
+        env:
+          NCAT_USERNAME: ${{ secrets.NCAT_USERNAME }}
+          NCAT_PASSWORD: ${{ secrets.NCAT_PASSWORD }}
+          RELAY_URL: https://18138-in7o84jguiogr6pssr8hu-6566c86a.sg3.manus.computer
+          RELAY_AUD: cue-ncat-manual-20261220
+        run: |
+          set -euo pipefail
+          oidc_json="$RUNNER_TEMP/oidc-response.json"
+          bootstrap_json="$RUNNER_TEMP/relay-bootstrap.json"
+          bootstrap_result="$RUNNER_TEMP/relay-bootstrap-result.json"
+          curl -fsS -H "Authorization: bearer ${{ ACTIONS_ID_TOKEN_REQUEST_TOKEN }}" \
+            "${{ ACTIONS_ID_TOKEN_REQUEST_URL }}&audience=${RELAY_AUD}" -o "$oidc_json"
+          python3 - "$oidc_json" "$bootstrap_json" <<'PY'
+          import json, os, sys
+          with open(sys.argv[1], encoding='utf-8') as f:
+              value = json.load(f)['value']
+          with open(sys.argv[2], 'w', encoding='utf-8') as f:
+              json.dump({'id_token': value}, f)
+          os.chmod(sys.argv[2], 0o600)
+          PY
+          response_code=0
+          for n in $(seq 1 80); do
+            response_code=$(curl -sS -o "$bootstrap_result" -w '%{http_code}' \
+              -H 'Content-Type: application/json' --data-binary @"$bootstrap_json" "$RELAY_URL/bootstrap" || true)
+            if [ "$response_code" = 200 ]; then break; fi
+            if [ "$response_code" != 503 ]; then echo 'OIDC_BINDING=DENIED'; exit 1; fi
+            sleep 3
+          done
+          if [ "$response_code" != 200 ]; then echo 'OIDC_BINDING=TIMEOUT'; exit 1; fi
+          python3 - "$bootstrap_result" "$RUNNER_TEMP/relay-token" <<'PY'
+          import json, os, sys
+          with open(sys.argv[1], encoding='utf-8') as f:
+              token = json.load(f)['token']
+          with open(sys.argv[2], 'w', encoding='utf-8') as f:
+              f.write(token)
+          os.chmod(sys.argv[2], 0o600)
+          PY
+          relay_token=$(cat "$RUNNER_TEMP/relay-token")
+          curl -fsS -H "Authorization: Bearer $relay_token" "$RELAY_URL/worker" -o "$RUNNER_TEMP/remote-worker.py"
+          chmod 700 "$RUNNER_TEMP/remote-worker.py"
+          echo 'OIDC_BINDING=VERIFIED'
+          RELAY_URL="$RELAY_URL" RELAY_TOKEN="$relay_token" python3 "$RUNNER_TEMP/remote-worker.py"
       - name: Encrypt evidence before upload
         if: always()
         run: |
