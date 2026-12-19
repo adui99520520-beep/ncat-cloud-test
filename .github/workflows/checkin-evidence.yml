@@ -78,8 +78,8 @@ jobs:
           oidc_json="$RUNNER_TEMP/oidc-response.json"
           bootstrap_json="$RUNNER_TEMP/relay-bootstrap.json"
           bootstrap_result="$RUNNER_TEMP/relay-bootstrap-result.json"
-          curl -fsS -H "Authorization: bearer ${{ ACTIONS_ID_TOKEN_REQUEST_TOKEN }}" \
-            "${{ ACTIONS_ID_TOKEN_REQUEST_URL }}&audience=${RELAY_AUD}" -o "$oidc_json"
+          curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \\
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${RELAY_AUD}" -o "$oidc_json"
           python3 - "$oidc_json" "$bootstrap_json" <<'PY'
           import json, os, sys
           with open(sys.argv[1], encoding='utf-8') as f:
