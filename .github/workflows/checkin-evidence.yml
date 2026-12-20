@@ -70,7 +70,7 @@ jobs:
         if: inputs.mode == 'interactive'
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         env:
-          RELAY_AUD: cue-ncat-manual-20261221
+          RELAY_AUD: cue-ncat-manual-20261221-r2
         with:
           script: |
             const fs = require('fs');
@@ -81,8 +81,8 @@ jobs:
         env:
           NCAT_USERNAME: ${{ secrets.NCAT_USERNAME }}
           NCAT_PASSWORD: ${{ secrets.NCAT_PASSWORD }}
-          RELAY_URL: https://18139-in7o84jguiogr6pssr8hu-6566c86a.sg3.manus.computer
-          RELAY_AUD: cue-ncat-manual-20261221
+          RELAY_URL: https://18140-in7o84jguiogr6pssr8hu-6566c86a.sg3.manus.computer
+          RELAY_AUD: cue-ncat-manual-20261221-r2
         run: |
           set -euo pipefail
           id_token_file="$RUNNER_TEMP/oidc-token"
