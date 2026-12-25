@@ -41,6 +41,14 @@ def account_page(user_label, status='今日签到', extra=''):
     )
 
 
+def signin_page(status='点击签到'):
+    return ET.fromstring(
+        '<hierarchy><node resource-id="app:id/btn_confirm_checkin" text="' + escape(status) + '" '
+        'class="android.widget.Button" enabled="true" visible-to-user="true" '
+        'clickable="true" bounds="[20,1000][220,1070]"/></hierarchy>'
+    )
+
+
 def login_page(account='', extra=''):
     return ET.fromstring(
         '<hierarchy>'
@@ -68,6 +76,7 @@ class CheckinIdentityTests(unittest.TestCase):
         checkin.OCR_LOGIN_FORM_PATH = None
         checkin.INITIAL_STATUS_AVAILABLE = False
         checkin.ATTEMPTED_SERVERS.clear()
+        checkin.CURRENT_LINE_UNVERIFIED = False
         checkin.IDENTITY_BLOCKED = False
         checkin.CHECKIN_MODE = 'checkin'
         checkin.SUMMARY_MODE = 'checkin'
@@ -182,6 +191,19 @@ class CheckinIdentityTests(unittest.TestCase):
         self.assertEqual(result, 1)
         network_error.assert_not_called()
         persistent_status.assert_not_called()
+
+    def test_persistent_profile_status_ignores_success_toast_without_signed_button(self):
+        profile = account_page(
+            checkin.EXPECTED_USER, status='今日签到', extra=xml_node('toast', '签到成功')
+        )
+        with patch.object(checkin, 'read_authenticated_account_screen', return_value=profile), \
+             patch.object(checkin, 'evidence'), \
+             contextlib.redirect_stdout(io.StringIO()):
+            status, observed = checkin.persistent_status_after_attempt('精品3', timeout=1)
+
+        self.assertIs(observed, profile)
+        self.assertEqual(status, 'AVAILABLE')
+        self.assertEqual(checkin.SUMMARY_TODAY_STATUS, 'AVAILABLE')
 
     def test_prefilled_or_mismatched_username_never_submits(self):
         prefilled = login_page(checkin.EXPECTED_USER)
@@ -394,9 +416,10 @@ class CheckinIdentityTests(unittest.TestCase):
             checkin.SUMMARY_TODAY_STATUS = 'SIGNED_IN'
             return 'SIGNED_IN', initial
 
+        signed_page = signin_page('已签到')
         with patch.dict(os.environ, {'GITHUB_STEP_SUMMARY': str(summary_path)}), \
              patch.object(probe, 'node_tap') as tap, \
-             patch.object(probe, 'read_ui', return_value=initial), \
+             patch.object(probe, 'read_ui', side_effect=[initial, signed_page, initial, signed_page]), \
              patch.object(checkin, 'clear_logcat'), \
              patch.object(checkin, 'evidence'), \
              patch.object(checkin, 'record_countdown'), \
@@ -404,7 +427,6 @@ class CheckinIdentityTests(unittest.TestCase):
              patch.object(checkin, 'inspect_ad_popup', return_value='CLEAR'), \
              patch.object(checkin, 'retry_decision_after_network_error', return_value=None), \
              patch.object(checkin, 'account_status', return_value='AVAILABLE'), \
-             patch.object(checkin, 'success', side_effect=(True, True)), \
              patch.object(checkin, 'persistent_status_after_attempt', side_effect=signed_in), \
              patch.object(checkin.time, 'sleep'):
             first = checkin.attempt_on_server('精品3', initial)
@@ -420,25 +442,99 @@ class CheckinIdentityTests(unittest.TestCase):
         self.assertIn('confirmation_click_attempted=no', summary)
         routes_value = next(line.split('=', 1)[1] for line in summary.splitlines() if line.startswith('attempted_routes='))
         routes = [] if routes_value == 'none' else routes_value.split(',')
-        self.assertLessEqual(len(routes), 5)
-        self.assertTrue(all(route in checkin.ALLOWED_SERVERS for route in routes))
+        self.assertLessEqual(len(routes), len(checkin.ALLOWED_SERVERS) + 1)
+        self.assertTrue(all(route in checkin.ALLOWED_SERVERS or route == checkin.UNKNOWN_CURRENT_LINE for route in routes))
         for forbidden in (
             checkin.EXPECTED_USER, 'RAW_PAGE_TEXT', 'mock-only-not-a-real-secret',
             'mock-token', '123456', '今日签到', '点击签到',
         ):
             self.assertNotIn(forbidden, summary)
 
-    def test_route_attempt_recorder_rejects_non_allowlisted_and_caps_at_five(self):
+    def test_route_attempt_recorder_rejects_non_allowlisted_and_caps_at_all_distinct_lines(self):
         self.assertFalse(checkin.record_route_attempt('RAW_PAGE_TEXT'))
+        self.assertTrue(checkin.record_route_attempt(checkin.UNKNOWN_CURRENT_LINE))
         for server in checkin.ALLOWED_SERVERS:
             self.assertTrue(checkin.record_route_attempt(server))
-        self.assertEqual(checkin.SUMMARY_ATTEMPTED_ROUTES, list(checkin.ALLOWED_SERVERS))
+        self.assertEqual(checkin.SUMMARY_ATTEMPTED_ROUTES,
+                         [checkin.UNKNOWN_CURRENT_LINE, *checkin.ALLOWED_SERVERS])
         self.assertFalse(checkin.record_route_attempt(checkin.ALLOWED_SERVERS[0]))
         self.assertFalse(checkin.record_route_attempt('another-unlisted-route'))
-        self.assertLessEqual(len(checkin.SUMMARY_ATTEMPTED_ROUTES), 5)
+        self.assertLessEqual(len(checkin.SUMMARY_ATTEMPTED_ROUTES), len(checkin.ALLOWED_SERVERS) + 1)
 
     def test_server_order_is_explicitly_premium_three_first(self):
         self.assertEqual(checkin.server_order('精品2'), ['精品3', '精品1', '精品2', '优化1', '精品5'])
+        self.assertEqual(checkin.server_order(checkin.UNKNOWN_CURRENT_LINE),
+                         [checkin.UNKNOWN_CURRENT_LINE, '精品3', '精品1', '精品2', '优化1', '精品5'])
+
+    def test_main_uses_current_route_as_unknown_when_settings_entry_is_unreadable(self):
+        account = account_page(checkin.EXPECTED_USER)
+        env = {
+            'NCAT_USERNAME': checkin.EXPECTED_USER,
+            'NCAT_PASSWORD': 'mock-only-not-a-real-secret',
+            'CHECKIN_MODE': 'checkin',
+        }
+        with patch.dict(os.environ, env, clear=True), \
+             patch.object(checkin, 'start_app_and_wait_for_account_ui',
+                          return_value=(account, 'AUTHENTICATED_EXPECTED')), \
+             patch.object(checkin, 'evidence'), \
+             patch.object(checkin, 'open_settings_from_account', return_value=None), \
+             patch.object(checkin, 'read_authenticated_account_screen', return_value=account), \
+             patch.object(checkin, 'attempt_on_server', return_value=0) as attempt, \
+             patch.object(checkin, 'switch_server') as switch, \
+             contextlib.redirect_stdout(io.StringIO()):
+            result = checkin.main()
+
+        self.assertEqual(result, 0)
+        attempt.assert_called_once_with(checkin.UNKNOWN_CURRENT_LINE, account)
+        switch.assert_not_called()
+        self.assertTrue(checkin.CURRENT_LINE_UNVERIFIED)
+        self.assertEqual(checkin.SUMMARY_ATTEMPTED_ROUTES, [])
+
+    def test_unknown_current_line_retries_on_next_distinct_line_after_network_error(self):
+        account = account_page(checkin.EXPECTED_USER)
+        env = {
+            'NCAT_USERNAME': checkin.EXPECTED_USER,
+            'NCAT_PASSWORD': 'mock-only-not-a-real-secret',
+            'CHECKIN_MODE': 'checkin',
+        }
+        with patch.dict(os.environ, env, clear=True), \
+             patch.object(checkin, 'start_app_and_wait_for_account_ui',
+                          return_value=(account, 'AUTHENTICATED_EXPECTED')), \
+             patch.object(checkin, 'evidence'), \
+             patch.object(checkin, 'open_settings_from_account', return_value=None), \
+             patch.object(checkin, 'read_authenticated_account_screen', return_value=account), \
+             patch.object(checkin, 'switch_server', return_value=('OK', account)) as switch, \
+             patch.object(checkin, 'attempt_on_server', side_effect=('RETRY', 0)) as attempt, \
+             contextlib.redirect_stdout(io.StringIO()):
+            result = checkin.main()
+
+        self.assertEqual(result, 0)
+        self.assertEqual([call.args[0] for call in attempt.call_args_list],
+                         [checkin.UNKNOWN_CURRENT_LINE, '精品3'])
+        switch.assert_called_once_with('精品3')
+
+    def test_known_nonpreferred_current_line_is_switched_to_premium_three_first(self):
+        account = account_page(checkin.EXPECTED_USER)
+        settings = ET.fromstring('<hierarchy><node resource-id="app:id/txt_line" text="精品1"/></hierarchy>')
+        env = {
+            'NCAT_USERNAME': checkin.EXPECTED_USER,
+            'NCAT_PASSWORD': 'mock-only-not-a-real-secret',
+            'CHECKIN_MODE': 'checkin',
+        }
+        with patch.dict(os.environ, env, clear=True), \
+             patch.object(checkin, 'start_app_and_wait_for_account_ui',
+                          return_value=(account, 'AUTHENTICATED_EXPECTED')), \
+             patch.object(checkin, 'evidence'), \
+             patch.object(checkin, 'open_settings_from_account', return_value=settings), \
+             patch.object(checkin, 'go_back_to_account', return_value=account), \
+             patch.object(checkin, 'switch_server', return_value=('OK', account)) as switch, \
+             patch.object(checkin, 'attempt_on_server', return_value=0) as attempt, \
+             contextlib.redirect_stdout(io.StringIO()):
+            result = checkin.main()
+
+        self.assertEqual(result, 0)
+        switch.assert_called_once_with('精品3')
+        attempt.assert_called_once_with('精品3', account)
 
     def test_today_signin_entry_requires_one_visible_semantic_control_and_ignores_ads(self):
         root = ET.fromstring(
@@ -472,6 +568,14 @@ class CheckinIdentityTests(unittest.TestCase):
         )
         self.assertEqual(len(checkin.find_confirm_target(root)), 1)
 
+        pending = ET.fromstring(
+            '<hierarchy><node resource-id="app:id/btn_confirm_checkin" text="待签到" '
+            'class="android.widget.Button" enabled="true" visible-to-user="true" '
+            'clickable="true" bounds="[20,1000][220,1070]"/></hierarchy>'
+        )
+        self.assertEqual(checkin.signin_page_status(pending), 'AVAILABLE')
+        self.assertEqual(len(checkin.find_confirm_target(pending)), 1)
+
         duplicated = ET.fromstring(
             '<hierarchy><node resource-id="app:id/btn_confirm_checkin" text="点击签到" '
             'class="android.widget.Button" enabled="true" visible-to-user="true" clickable="true" '
@@ -481,6 +585,15 @@ class CheckinIdentityTests(unittest.TestCase):
             'bounds="[250,1000][450,1070]"/></node></hierarchy>'
         )
         self.assertEqual(len(checkin.find_confirm_target(duplicated)), 1)
+
+    def test_signin_page_status_rejects_conflicting_or_toast_only_labels(self):
+        self.assertEqual(checkin.signin_page_status(signin_page('已签到')), 'SIGNED_IN')
+        self.assertEqual(checkin.signin_page_status(signin_page('待签到')), 'AVAILABLE')
+        self.assertEqual(checkin.signin_page_status(signin_page('签到成功')), 'UNKNOWN')
+        conflict = ET.fromstring(
+            '<hierarchy><node text="已签到"/><node text="待签到"/></hierarchy>'
+        )
+        self.assertEqual(checkin.signin_page_status(conflict), 'CONFLICT')
 
     def test_countdown_and_ambiguous_overlay_wait_without_clicking(self):
         countdown = ET.fromstring(
@@ -563,13 +676,10 @@ class CheckinIdentityTests(unittest.TestCase):
         tap.assert_not_called()
         self.assertFalse(checkin.ENTRY_CLICK_ATTEMPTED)
 
-    def test_attempt_confirms_only_once_and_requires_persistent_account_status(self):
+    def test_pending_attempt_confirms_once_and_requires_both_pages_to_persist(self):
         account = account_page(checkin.EXPECTED_USER)
-        confirm = ET.fromstring(
-            '<hierarchy><node resource-id="app:id/btn_confirm_checkin" text="点击签到" '
-            'class="android.widget.Button" enabled="true" visible-to-user="true" '
-            'clickable="true" bounds="[20,1000][220,1070]"/></hierarchy>'
-        )
+        pending = signin_page('待签到')
+        signed = signin_page('已签到')
         checkin.AUTHENTICATED = True
         checkin.EXPECTED_ACCOUNT_VERIFIED_THIS_RUN = True
         checkin.INITIAL_STATUS_AVAILABLE = True
@@ -578,7 +688,7 @@ class CheckinIdentityTests(unittest.TestCase):
             checkin.SUMMARY_TODAY_STATUS = 'SIGNED_IN'
             return 'SIGNED_IN', account
 
-        with patch.object(probe, 'read_ui', side_effect=[account, confirm, confirm, confirm]), \
+        with patch.object(probe, 'read_ui', side_effect=[account, pending, pending, signed]), \
              patch.object(checkin, 'capture_private_screenshot', return_value=None), \
              patch.object(checkin, 'inspect_ad_popup', return_value='CLEAR'), \
              patch.object(checkin, 'clear_logcat'), \
@@ -598,6 +708,65 @@ class CheckinIdentityTests(unittest.TestCase):
         self.assertTrue(checkin.CONFIRM_CLICK_ATTEMPTED)
         status.assert_called_once()
         self.assertEqual(checkin.SUMMARY_TODAY_STATUS, 'SIGNED_IN')
+        self.assertEqual(checkin.SUMMARY_RESULT_CODE, 'SIGNIN_SUCCESS_PERSISTENT')
+
+    def test_pending_button_is_never_tapped_twice_on_same_line_without_persistence(self):
+        account = account_page(checkin.EXPECTED_USER)
+        pending = signin_page('待签到')
+        checkin.AUTHENTICATED = True
+        checkin.EXPECTED_ACCOUNT_VERIFIED_THIS_RUN = True
+        checkin.INITIAL_STATUS_AVAILABLE = True
+        clock = [0.0]
+        reads = [account]
+
+        def read_ui(timeout=None):
+            return reads.pop(0) if reads else pending
+
+        def sleep(seconds):
+            clock[0] += seconds
+
+        with patch.object(checkin, 'CHECKIN_TARGET_WAIT_TIMEOUT', 2), \
+             patch.object(checkin.time, 'monotonic', side_effect=lambda: clock[0]), \
+             patch.object(checkin.time, 'sleep', side_effect=sleep), \
+             patch.object(probe, 'read_ui', side_effect=read_ui), \
+             patch.object(checkin, 'capture_private_screenshot', return_value=None), \
+             patch.object(checkin, 'inspect_ad_popup', return_value='CLEAR'), \
+             patch.object(checkin, 'clear_logcat'), \
+             patch.object(checkin, 'evidence'), \
+             patch.object(checkin, 'record_countdown'), \
+             patch.object(checkin, 'retry_decision_after_network_error', return_value=None), \
+             patch.object(checkin, 'persistent_status_after_attempt') as status, \
+             patch.object(probe, 'node_tap') as tap, \
+             contextlib.redirect_stdout(io.StringIO()):
+            result = checkin.attempt_on_server('精品3', account)
+
+        self.assertEqual(result, 1)
+        self.assertEqual(tap.call_count, 2)  # entry once and pending action once
+        self.assertTrue(checkin.CONFIRM_CLICK_ATTEMPTED)
+        status.assert_not_called()
+        self.assertEqual(checkin.SUMMARY_RESULT_CODE, 'STOP_SIGNIN_PAGE_UNCONFIRMED')
+
+    def test_already_signed_signin_page_prevents_confirmation_tap(self):
+        account = account_page(checkin.EXPECTED_USER)
+        signed = signin_page('已签到')
+        checkin.AUTHENTICATED = True
+        checkin.EXPECTED_ACCOUNT_VERIFIED_THIS_RUN = True
+        checkin.INITIAL_STATUS_AVAILABLE = True
+
+        with patch.object(probe, 'read_ui', side_effect=[account, signed]), \
+             patch.object(checkin, 'capture_private_screenshot', return_value=None), \
+             patch.object(checkin, 'inspect_ad_popup', return_value='CLEAR'), \
+             patch.object(checkin, 'retry_decision_after_network_error', return_value=None), \
+             patch.object(checkin, 'persistent_status_after_attempt', return_value=('SIGNED_IN', account)) as status, \
+             patch.object(probe, 'node_tap') as tap, \
+             contextlib.redirect_stdout(io.StringIO()):
+            result = checkin.attempt_on_server('精品3', account)
+
+        self.assertEqual(result, 0)
+        tap.assert_called_once()  # only the navigation entry, never the check-in button
+        self.assertFalse(checkin.CONFIRM_CLICK_ATTEMPTED)
+        status.assert_called_once()
+        self.assertEqual(checkin.SUMMARY_RESULT_CODE, 'ALREADY_CHECKED_IN')
 
     def test_route_retry_requires_explicit_network_io_error(self):
         with patch.object(checkin, 'network_io_error', return_value=False), \
@@ -610,6 +779,29 @@ class CheckinIdentityTests(unittest.TestCase):
              contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(checkin.retry_decision_after_network_error('精品3', timeout=10), 'RETRY')
         status.assert_called_once_with('精品3', timeout=10)
+
+    def test_network_io_retry_stops_if_either_page_is_signed_or_statuses_conflict(self):
+        signed = signin_page('已签到')
+        pending = signin_page('待签到')
+        with patch.object(checkin, 'network_io_error', return_value=True), \
+             patch.object(checkin, 'persistent_status_after_attempt', return_value=('AVAILABLE', None)), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(checkin.retry_decision_after_network_error('精品3', signed, timeout=10), 1)
+
+        with patch.object(checkin, 'network_io_error', return_value=True), \
+             patch.object(checkin, 'persistent_status_after_attempt', return_value=('SIGNED_IN', None)), \
+             patch.object(checkin, 'CONFIRM_CLICK_ATTEMPTED', True), \
+             contextlib.redirect_stdout(output := io.StringIO()):
+            result = checkin.retry_decision_after_network_error('精品3', pending, timeout=10)
+        self.assertEqual(result, 1)
+        self.assertEqual(checkin.SUMMARY_RESULT_CODE, 'STOP_CHECKIN_STATUS_CONFLICT')
+        self.assertIn('RESULT=STOP_CHECKIN_STATUS_CONFLICT', output.getvalue())
+        self.assertNotIn('NO_CLICK', output.getvalue())
+
+        with patch.object(checkin, 'network_io_error', return_value=True), \
+             patch.object(checkin, 'persistent_status_after_attempt', return_value=('SIGNED_IN', None)), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(checkin.retry_decision_after_network_error('精品3', signed, timeout=10), 0)
 
     def test_network_io_ocr_and_logcat_share_one_timeout_budget(self):
         with patch.object(checkin.time, 'monotonic', side_effect=(0, 0, 4)), \

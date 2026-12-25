@@ -24,12 +24,15 @@ EXPECTED_USER = os.environ.get('NCAT_USERNAME', '')
 # SHA-256 of the sole authorized account, normalized to lowercase UTF-8.
 EXPECTED_USER_SHA256 = 'f5d1b7f756ff854bb84f45a7692f67688bae24338a1e607c748d9d028fa98d52'
 ALLOWED_SERVERS = ('精品1', '精品2', '精品3', '优化1', '精品5')
+UNKNOWN_CURRENT_LINE = '未知'
 APP_UI_READY_TIMEOUT = 90
 APP_UI_POLL_INTERVAL = 2
 APP_UI_COMMAND_TIMEOUT = 12
 CHECKIN_TARGET_WAIT_TIMEOUT = 90
 CHECKIN_POLL_INTERVAL = 1.0
 OVERLAY_OCR_TIMEOUT = 3
+SIGNIN_PAGE_AVAILABLE_LABELS = frozenset(('点击签到', '待签到'))
+SIGNIN_PAGE_SIGNED_LABELS = frozenset(('已签到', '今日已签到'))
 AD_TEXT_MARKERS = ('广告', '推广', '赞助', 'sponsored', 'advertisement')
 POPUP_CONTAINER_MARKERS = ('dialog', 'popup', 'modal', 'overlay')
 SEMANTIC_CLOSE_LABELS = frozenset(('关闭', '关闭广告', '跳过', '跳过广告', 'close', 'closead', 'skip', 'skipad'))
@@ -76,6 +79,7 @@ LOGIN_USERNAME_VERIFIED_THIS_RUN = False
 OCR_LOGIN_FORM_PATH = None
 INITIAL_STATUS_AVAILABLE = False
 ATTEMPTED_SERVERS = set()
+CURRENT_LINE_UNVERIFIED = False
 IDENTITY_BLOCKED = False
 CHECKIN_MODE = 'checkin'
 SUMMARY_MODE = 'checkin'
@@ -88,6 +92,8 @@ SUMMARY_RESULT_CODE = 'NOT_STARTED'
 SUMMARY_RESULT_CODES = frozenset((
     'NOT_STARTED', 'STOP_INVALID_MODE', 'STOP_ACCOUNT_CONFIG',
     'STOP_IDENTITY_UNVERIFIED', 'STOP_VERIFICATION_REQUIRED', 'STOP_APP_UI_UNKNOWN', 'STOP_STATUS_UNKNOWN',
+    'STOP_CHECKIN_STATUS_CONFLICT', 'STOP_SIGNIN_PAGE_UNCONFIRMED',
+    'STOP_CURRENT_LINE_UNKNOWN_AND_STATUS_UNAVAILABLE',
     'ALREADY_CHECKED_IN', 'VERIFY_STATUS_AVAILABLE', 'CHECKIN_IN_PROGRESS',
     'CHECKIN_COMPLETE', 'CHECKIN_STOP', 'STOP_ERROR', 'STOP_NETWORK_IO_EXHAUSTED',
 ))
@@ -117,9 +123,9 @@ def write_step_summary():
     ) else 'UNKNOWN'
     routes = []
     for server in SUMMARY_ATTEMPTED_ROUTES:
-        if server in ALLOWED_SERVERS and server not in routes:
+        if (server in ALLOWED_SERVERS or server == UNKNOWN_CURRENT_LINE) and server not in routes:
             routes.append(server)
-            if len(routes) == 5:
+            if len(routes) == len(ALLOWED_SERVERS) + 1:
                 break
     result = SUMMARY_RESULT_CODE if SUMMARY_RESULT_CODE in SUMMARY_RESULT_CODES else 'UNKNOWN'
     lines = (
@@ -140,9 +146,9 @@ def write_step_summary():
 
 def record_route_attempt(server):
     """Record a route only when its check-in entry tap is about to be attempted."""
-    if server not in ALLOWED_SERVERS or server in SUMMARY_ATTEMPTED_ROUTES:
+    if (server not in ALLOWED_SERVERS and server != UNKNOWN_CURRENT_LINE) or server in SUMMARY_ATTEMPTED_ROUTES:
         return False
-    if len(SUMMARY_ATTEMPTED_ROUTES) >= 5:
+    if len(SUMMARY_ATTEMPTED_ROUTES) >= len(ALLOWED_SERVERS) + 1:
         return False
     SUMMARY_ATTEMPTED_ROUTES.append(server)
     return True
@@ -484,10 +490,10 @@ def authenticated_account_screen(root):
     return EXPECTED_ACCOUNT_VERIFIED_THIS_RUN
 
 
-def account_status(root):
+def account_status(root, require_persistent=False):
     if not account_screen(root):
         return 'NOT_ACCOUNT_SCREEN'
-    if success(root):
+    if not require_persistent and success(root):
         return 'SIGNED_IN'
     try:
         button = p.node_by_id(root, 'txt_accelerate').get('text', '').strip()
@@ -497,6 +503,22 @@ def account_status(root):
         return 'AVAILABLE'
     if '已签到' in button:
         return 'SIGNED_IN'
+    return 'UNKNOWN'
+
+
+def signin_page_status(root):
+    """Classify only exact persistent check-in-page labels, never a toast alone."""
+    if root is None or account_screen(root) or verification_required(root):
+        return 'UNKNOWN'
+    labels = {label for node in root.iter() for label in node_labels(node)}
+    signed = bool(labels & SIGNIN_PAGE_SIGNED_LABELS)
+    available = bool(labels & SIGNIN_PAGE_AVAILABLE_LABELS)
+    if signed and available:
+        return 'CONFLICT'
+    if signed:
+        return 'SIGNED_IN'
+    if available:
+        return 'AVAILABLE'
     return 'UNKNOWN'
 
 
@@ -1031,6 +1053,8 @@ def go_back_to_account():
 
 
 def server_order(current):
+    if current == UNKNOWN_CURRENT_LINE:
+        return [UNKNOWN_CURRENT_LINE, *PREFERRED_SERVERS]
     if current not in ALLOWED_SERVERS:
         return []
     return list(PREFERRED_SERVERS)
@@ -1138,7 +1162,7 @@ def persistent_status_after_attempt(server, timeout=CHECKIN_TARGET_WAIT_TIMEOUT)
     evidence('04-persistent-account-status-' + server, ui, timeout=max(0.1, timeout))
     if not authenticated_account_screen(ui):
         return 'UNREAD', ui
-    status = account_status(ui)
+    status = account_status(ui, require_persistent=True)
     SUMMARY_TODAY_STATUS = status if status in ('SIGNED_IN', 'AVAILABLE') else 'UNKNOWN'
     if status == 'SIGNED_IN':
         print('PERSISTENT_STATUS=已签到', flush=True)
@@ -1155,7 +1179,9 @@ def find_confirm_target(root):
     parents = parent_nodes(root)
     matches = {}
     for node in root.iter():
-        if '点击签到' not in node_labels(node) or is_ad_content_node(node, parents):
+        if not any(label in node_labels(node) for label in SIGNIN_PAGE_AVAILABLE_LABELS):
+            continue
+        if is_ad_content_node(node, parents):
             continue
         target = _actionable_semantic_node(
             root, node, parents, role_markers=('checkin', 'signin', 'sign_in', 'confirm', 'submit')
@@ -1165,17 +1191,43 @@ def find_confirm_target(root):
     return matches
 
 
+def verify_dual_page_status(server, signin_ui, was_clicked=False, timeout=CHECKIN_TARGET_WAIT_TIMEOUT):
+    """Accept success only when the check-in page and account page both persist as signed in."""
+    global SUMMARY_RESULT_CODE
+    signin_status = signin_page_status(signin_ui)
+    if signin_status == 'CONFLICT':
+        SUMMARY_RESULT_CODE = 'STOP_CHECKIN_STATUS_CONFLICT'
+        print('RESULT=STOP_CHECKIN_STATUS_CONFLICT', flush=True)
+        return 1
+    if signin_status != 'SIGNED_IN':
+        return None
+    print('SIGNIN_PAGE_STATUS=已签到', flush=True)
+    profile_status, _ = persistent_status_after_attempt(server, timeout=max(0.0, timeout))
+    if profile_status == 'SIGNED_IN':
+        SUMMARY_RESULT_CODE = 'SIGNIN_SUCCESS_PERSISTENT' if was_clicked else 'ALREADY_CHECKED_IN'
+        print('RESULT=' + SUMMARY_RESULT_CODE, flush=True)
+        return 0
+    SUMMARY_RESULT_CODE = 'STOP_CHECKIN_STATUS_CONFLICT'
+    print('RESULT=STOP_CHECKIN_STATUS_CONFLICT', flush=True)
+    return 1
+
+
 def retry_decision_after_network_error(server, ui=None, image_path=None, timeout=CHECKIN_TARGET_WAIT_TIMEOUT):
+    global SUMMARY_RESULT_CODE
     if IDENTITY_BLOCKED:
         print('RESULT=STOP_ACCOUNT_IDENTITY_BLOCKED_NO_ROUTE_RETRY', flush=True)
         return 1
     if not network_io_error(ui, image_path, timeout=max(0.1, timeout)):
         return None
     print('NETWORK_IO_ERROR_DETECTED=YES', flush=True)
+    signin_status = signin_page_status(ui)
+    if signin_status in ('SIGNED_IN', 'CONFLICT'):
+        return verify_dual_page_status(server, ui, was_clicked=CONFIRM_CLICK_ATTEMPTED, timeout=timeout)
     status, _ = persistent_status_after_attempt(server, timeout=max(0.0, timeout))
     if status == 'SIGNED_IN':
-        print('RESULT=SIGNIN_SUCCESS_PERSISTENT', flush=True)
-        return 0
+        SUMMARY_RESULT_CODE = 'STOP_CHECKIN_STATUS_CONFLICT'
+        print('RESULT=STOP_CHECKIN_STATUS_CONFLICT', flush=True)
+        return 1
     if status == 'AVAILABLE' or status == 'UNREAD':
         # The next server gets a fresh read-only status check before any tap.
         print('NETWORK_IO_RETRY_NEXT_DISTINCT_LINE=' + server, flush=True)
@@ -1186,7 +1238,7 @@ def retry_decision_after_network_error(server, ui=None, image_path=None, timeout
 
 def attempt_on_server(server, initial_ui):
     """Try one line once, polling semantic controls within one 90-second deadline."""
-    global ENTRY_CLICK_ATTEMPTED, CONFIRM_CLICK_ATTEMPTED, SUMMARY_TODAY_STATUS
+    global ENTRY_CLICK_ATTEMPTED, CONFIRM_CLICK_ATTEMPTED, SUMMARY_TODAY_STATUS, SUMMARY_RESULT_CODE
     if CHECKIN_MODE != 'checkin':
         print('RESULT=STOP_MODE_NOT_CHECKIN_NO_CLICK', flush=True)
         return 1
@@ -1205,7 +1257,7 @@ def attempt_on_server(server, initial_ui):
         print('INITIAL_STATUS=未知', flush=True)
         print('RESULT=STOP_INITIAL_STATUS_UNKNOWN_NO_CLICK', flush=True)
         return 1
-    if server not in ALLOWED_SERVERS:
+    if server not in ALLOWED_SERVERS and not (server == UNKNOWN_CURRENT_LINE and CURRENT_LINE_UNVERIFIED):
         print('RESULT=STOP_UNSUPPORTED_LINE_NO_CLICK', flush=True)
         return 1
     if server in ATTEMPTED_SERVERS:
@@ -1308,7 +1360,7 @@ def attempt_on_server(server, initial_ui):
     entry_time = time.monotonic()
     evidence('02-after-entry-' + server, ui, timeout=max(0.1, min(8, deadline - time.monotonic())))
 
-    network_error_seen = False
+    confirm_tapped = False
     while time.monotonic() < deadline:
         remaining = deadline - time.monotonic()
         try:
@@ -1343,20 +1395,22 @@ def attempt_on_server(server, initial_ui):
         if block_on_other_email(ui):
             print('RESULT=STOP_OTHER_EMAIL_VISIBLE_NO_FURTHER_TAPS', flush=True)
             return 1
+        signin_state = signin_page_status(ui)
+        if signin_state in ('SIGNED_IN', 'CONFLICT'):
+            result = verify_dual_page_status(
+                server, ui, was_clicked=CONFIRM_CLICK_ATTEMPTED,
+                timeout=max(0.0, deadline - time.monotonic()),
+            )
+            if result is not None:
+                return result
         decision = retry_decision_after_network_error(
             server, ui, image_path, timeout=max(0.0, deadline - time.monotonic())
         )
         if decision is not None:
             return decision
-        if success(ui):
-            status, _ = persistent_status_after_attempt(
-                server, timeout=max(0.0, deadline - time.monotonic())
-            )
-            if status == 'SIGNED_IN':
-                print('RESULT=SIGNIN_SUCCESS_PERSISTENT', flush=True)
-                return 0
-            print('RESULT=STOP_SUCCESS_TOAST_NOT_PERSISTENT', flush=True)
-            return 1
+        if confirm_tapped or signin_state != 'AVAILABLE':
+            time.sleep(min(CHECKIN_POLL_INTERVAL, max(0.05, remaining)))
+            continue
 
         confirm_targets = find_confirm_target(ui)
         if len(confirm_targets) > 1:
@@ -1381,6 +1435,16 @@ def attempt_on_server(server, initial_ui):
             if block_on_other_email(fresh_ui):
                 print('RESULT=STOP_OTHER_EMAIL_VISIBLE_NO_CONFIRM_TAP', flush=True)
                 return 1
+            fresh_signin_state = signin_page_status(fresh_ui)
+            if fresh_signin_state in ('SIGNED_IN', 'CONFLICT'):
+                result = verify_dual_page_status(
+                    server, fresh_ui, was_clicked=CONFIRM_CLICK_ATTEMPTED,
+                    timeout=max(0.0, deadline - time.monotonic()),
+                )
+                if result is not None:
+                    return result
+            if fresh_signin_state != 'AVAILABLE':
+                continue
             if countdown_values(fresh_ui):
                 record_countdown(fresh_ui, entry_time, seen_countdowns)
                 continue
@@ -1395,44 +1459,15 @@ def attempt_on_server(server, initial_ui):
                 return 1
             CONFIRM_CLICK_ATTEMPTED = True
             p.node_tap(next(iter(candidates.values())))
+            confirm_tapped = True
             print('CONFIRM_TAPPED_ONCE=' + server, flush=True)
-            try:
-                after_confirm_ui = p.read_ui(timeout=max(0.1, min(
-                    APP_UI_COMMAND_TIMEOUT, deadline - time.monotonic()
-                )))
-            except Exception:
-                after_confirm_ui = None
-            after_confirm_image = capture_private_screenshot(
-                '04-after-confirm-ad-scan-' + server,
-                timeout=min(8, max(0.1, deadline - time.monotonic())),
-            )
-            after_confirm_overlay = inspect_ad_popup(
-                after_confirm_ui, after_confirm_image, deadline=deadline
-            )
-            if after_confirm_overlay == 'CLEAR':
-                network_error_seen = network_io_error(
-                    after_confirm_ui, after_confirm_image,
-                    timeout=max(0.1, deadline - time.monotonic()),
-                )
-            status, _ = persistent_status_after_attempt(
-                server, timeout=max(0.0, deadline - time.monotonic())
-            )
-            if status == 'SIGNED_IN':
-                print('RESULT=SIGNIN_SUCCESS_PERSISTENT', flush=True)
-                return 0
-            if network_error_seen and status in ('AVAILABLE', 'UNREAD'):
-                print('NETWORK_IO_RETRY_NEXT_DISTINCT_LINE=' + server, flush=True)
-                return 'RETRY'
-            if status == 'AVAILABLE':
-                print('RESULT=STOP_UNCONFIRMED_AFTER_SINGLE_CONFIRM_TAP', flush=True)
-            else:
-                print('RESULT=STOP_PERSISTENT_STATUS_UNREAD', flush=True)
-            return 1
+            continue
 
         time.sleep(min(CHECKIN_POLL_INTERVAL, max(0.05, remaining)))
 
-    if network_error_seen:
-        print('RESULT=STOP_NETWORK_IO_STATUS_NOT_CONFIRMED', flush=True)
+    if confirm_tapped:
+        SUMMARY_RESULT_CODE = 'STOP_SIGNIN_PAGE_UNCONFIRMED'
+        print('RESULT=STOP_SIGNIN_PAGE_UNCONFIRMED', flush=True)
     else:
         print('RESULT=STOP_TARGET_WAIT_TIMEOUT_NO_AD_CLICK', flush=True)
     return 1
@@ -1603,11 +1638,12 @@ def main():
     global USERNAME, PASSWORD, AUTHENTICATED, EXPECTED_ACCOUNT_VERIFIED_THIS_RUN
     global LOGIN_USERNAME_VERIFIED_THIS_RUN, INITIAL_STATUS_AVAILABLE, IDENTITY_BLOCKED
     global CHECKIN_MODE, SUMMARY_MODE, SUMMARY_IDENTITY_STATUS, SUMMARY_TODAY_STATUS
-    global ENTRY_CLICK_ATTEMPTED, CONFIRM_CLICK_ATTEMPTED, SUMMARY_RESULT_CODE
+    global ENTRY_CLICK_ATTEMPTED, CONFIRM_CLICK_ATTEMPTED, SUMMARY_RESULT_CODE, CURRENT_LINE_UNVERIFIED
     AUTHENTICATED = False
     EXPECTED_ACCOUNT_VERIFIED_THIS_RUN = False
     LOGIN_USERNAME_VERIFIED_THIS_RUN = False
     INITIAL_STATUS_AVAILABLE = False
+    CURRENT_LINE_UNVERIFIED = False
     IDENTITY_BLOCKED = False
     ATTEMPTED_SERVERS.clear()
     CHECKIN_MODE = 'checkin'
@@ -1688,23 +1724,40 @@ def main():
 
     settings = open_settings_from_account()
     if settings is None:
-        print('RESULT=STOP_CURRENT_LINE_NOT_READABLE', flush=True)
-        return 1
-    current_server = p.node_by_id(settings, 'txt_line').get('text', '').strip()
-    if current_server not in ALLOWED_SERVERS:
-        print('RESULT=STOP_UNSUPPORTED_CURRENT_LINE', flush=True)
-        return 1
-    print('CURRENT_LINE=' + current_server, flush=True)
-    ui = go_back_to_account()
-    if ui is None:
-        print('RESULT=STOP_ACCOUNT_SCREEN_NOT_REACHED', flush=True)
-        return 1
+        CURRENT_LINE_UNVERIFIED = True
+        current_server = UNKNOWN_CURRENT_LINE
+        print('CURRENT_LINE=' + UNKNOWN_CURRENT_LINE, flush=True)
+        print('LINE_SELECTION=UNAVAILABLE_USING_CURRENT_LINE', flush=True)
+        ui = read_authenticated_account_screen()
+        if ui is None:
+            print('RESULT=STOP_CURRENT_LINE_UNKNOWN_AND_STATUS_UNAVAILABLE', flush=True)
+            return 1
+        fallback_status = account_status(ui)
+        SUMMARY_TODAY_STATUS = fallback_status if fallback_status in ('SIGNED_IN', 'AVAILABLE') else 'UNKNOWN'
+        if fallback_status == 'SIGNED_IN':
+            SUMMARY_RESULT_CODE = 'ALREADY_CHECKED_IN'
+            print('RESULT=ALREADY_CHECKED_IN', flush=True)
+            return 0
+        if fallback_status != 'AVAILABLE':
+            print('RESULT=STOP_CURRENT_LINE_UNKNOWN_AND_STATUS_UNAVAILABLE', flush=True)
+            return 1
+    else:
+        current_server = p.node_by_id(settings, 'txt_line').get('text', '').strip()
+        if current_server not in ALLOWED_SERVERS:
+            print('RESULT=STOP_UNSUPPORTED_CURRENT_LINE', flush=True)
+            return 1
+        print('CURRENT_LINE=' + current_server, flush=True)
+        ui = go_back_to_account()
+        if ui is None:
+            print('RESULT=STOP_ACCOUNT_SCREEN_NOT_REACHED', flush=True)
+            return 1
 
-    for index, server in enumerate(server_order(current_server)):
+    selected_server = current_server
+    for server in server_order(current_server):
         if server in ATTEMPTED_SERVERS:
             print('RESULT=STOP_DUPLICATE_LINE_BLOCKED', flush=True)
             return 1
-        if index == 0:
+        if server == selected_server:
             line_ui = ui
         else:
             switch_result, line_ui = switch_server(server)
@@ -1720,6 +1773,7 @@ def main():
                 print('RESULT=STOP_LINE_SWITCH_UNVERIFIED', flush=True)
                 return 1
             ui = line_ui
+            selected_server = server
 
         if not AUTHENTICATED or not authenticated_account_screen(line_ui):
             print('RESULT=STOP_EXPECTED_ACCOUNT_NOT_VERIFIED_NO_CLICK', flush=True)
