@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 from xml.sax.saxutils import escape
 import hashlib
+import json
 import struct
 from types import ModuleType, SimpleNamespace
 
@@ -311,7 +312,8 @@ class CheckinIdentityTests(unittest.TestCase):
                 self.assertEqual(summary[4], 'entry_click_attempted=no')
                 self.assertEqual(summary[5], 'confirmation_click_attempted=no')
                 self.assertEqual(summary[6], 'result_code=' + result_code)
-                self.assertEqual(calls['private_screenshot'], 1 if state == 'UNKNOWN' else 0)
+                # The wait helper owns the private screenshot on timeout; main must not duplicate it.
+                self.assertEqual(calls['private_screenshot'], 0)
 
     def test_verify_mode_unknown_current_day_status_stops_without_click(self):
         expected = account_page(checkin.EXPECTED_USER, status='Loading')
@@ -853,11 +855,56 @@ class CheckinIdentityTests(unittest.TestCase):
         self.assertGreater(max(timeouts), 5)
         self.assertEqual(checkin.APP_UI_COMMAND_TIMEOUT, 12)
 
-        with patch.object(probe, 'read_ui') as read_ui_mock:
+        with patch.object(probe, 'read_ui') as read_ui_mock, \
+             patch.object(checkin, 'capture_private_screenshot', return_value=None), \
+             patch.object(checkin, 'private_ocr_lines', return_value=[]):
             ui, state = checkin.wait_for_account_ui(timeout=0)
         self.assertIsNone(ui)
         self.assertEqual(state, 'UNKNOWN')
         read_ui_mock.assert_not_called()
+
+    def test_unknown_ui_timeout_records_private_diagnostic_without_raw_text_or_checkin_tap(self):
+        with tempfile.TemporaryDirectory(prefix='unknown-ui-diagnostic-') as directory:
+            base = Path(directory)
+            image_path = base / 'unknown.png'
+            image_path.write_bytes(b'\x89PNG\r\n\x1a\n' + b'\x00' * 8 + struct.pack('>II', 720, 1280))
+            unknown = ET.fromstring(
+                '<hierarchy><node class="android.webkit.WebView" text="PRIVATE_MARKER"/></hierarchy>'
+            )
+            ocr_lines = [
+                (checkin.STARTUP_ROUTE_SHA256, (10, 10, 20, 20)),
+                ('a' * 64, (30, 30, 40, 40)),
+            ]
+            with patch.object(checkin, 'BASE', base), \
+                 patch.object(probe, 'read_ui', return_value=unknown) as read_ui, \
+                 patch.object(checkin, 'classify_account_ui', return_value='UNKNOWN'), \
+                 patch.object(checkin, 'capture_private_screenshot', return_value=image_path) as capture, \
+                 patch.object(checkin, 'private_ocr_lines', return_value=ocr_lines) as private_ocr, \
+                 patch.object(checkin.time, 'monotonic', side_effect=(0.0, 0.0, 1.0)), \
+                 patch.object(probe, 'node_tap') as tap:
+                ui, state = checkin.wait_for_account_ui(timeout=1)
+
+            self.assertIsNone(ui)
+            self.assertEqual(state, 'UNKNOWN')
+            read_ui.assert_called_once()
+            capture.assert_called_once()
+            private_ocr.assert_called_once_with(image_path, timeout=3)
+            tap.assert_not_called()
+
+            diagnostic_path = base / '00-app-ui-diagnostic.json'
+            diagnostic = json.loads(diagnostic_path.read_text(encoding='utf-8'))
+            self.assertEqual(diagnostic['stop_reason'], 'APP_UI_WAIT_TIMEOUT_UNKNOWN')
+            self.assertEqual(diagnostic['last_ui_state'], 'UNKNOWN')
+            self.assertEqual(diagnostic['recognized_fingerprints'], ['STARTUP_ROUTE'])
+            self.assertEqual(diagnostic['screenshot']['dimensions'], [720, 1280])
+            self.assertEqual(diagnostic['checkin_button_tap_attempted'], False)
+            self.assertEqual(diagnostic['navigation_tapped'], {
+                'startup_route': False, 'guest_login': False, 'my_tab': False,
+            })
+            serialized = diagnostic_path.read_text(encoding='utf-8')
+            self.assertNotIn('PRIVATE_MARKER', serialized)
+            self.assertNotIn(checkin.EXPECTED_USER, serialized)
+            self.assertNotIn('a' * 64, serialized)
 
     def test_home_webview_uses_only_unique_ocr_my_tab_fingerprint(self):
         unknown = ET.fromstring('<hierarchy><node class="android.webkit.WebView"/></hierarchy>')

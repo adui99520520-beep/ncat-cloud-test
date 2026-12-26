@@ -9,6 +9,7 @@ import struct
 import subprocess
 import sys
 import time
+import json
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -69,6 +70,25 @@ LOGIN_SUBMIT_SHA256_VARIANTS = frozenset((LOGIN_SUBMIT_SHA256, LOGIN_SUBMIT_SHA2
 LOGIN_SUBMIT_REGION = (20, 530, 700, 640)
 LOGIN_ACCOUNT_TAP_POINT = (360, 295)
 LOGIN_PASSWORD_TAP_POINT = (360, 418)
+APP_UI_DIAGNOSTIC_STATES = frozenset((
+    'NOT_READ', 'UNKNOWN', 'AUTHENTICATED_EXPECTED', 'AUTHENTICATED_OTHER_ACCOUNT',
+    'AUTHENTICATED_IDENTITY_UNVERIFIED', 'OTHER_EMAIL_VISIBLE', 'LOGIN_FORM',
+    'LOGIN_FORM_OCR', 'LOGGED_OUT', 'VERIFICATION_REQUIRED', 'AUTHENTICATED',
+))
+APP_UI_DIAGNOSTIC_OVERLAYS = frozenset(('NOT_CHECKED', 'CLEAR', 'WAIT', 'DISMISSED', 'UNKNOWN'))
+APP_UI_DIAGNOSTIC_FINGERPRINTS = (
+    ('STARTUP_ROUTE', (STARTUP_ROUTE_SHA256,)),
+    ('IMMERSIVE_TITLE', (IMMERSIVE_TITLE_SHA256,)),
+    ('IMMERSIVE_BUTTON', (IMMERSIVE_BUTTON_SHA256,)),
+    ('MY_TAB', (MY_TAB_SHA256,)),
+    ('GUEST_ACCOUNT_ENTRY', (GUEST_ACCOUNT_LABEL_SHA256,)),
+    ('LOGIN_TITLE', (LOGIN_TITLE_SHA256,)),
+    ('LOGIN_ACCOUNT_TAB', (LOGIN_ACCOUNT_TAB_SHA256,)),
+    ('LOGIN_ACCOUNT_FIELD', (LOGIN_ACCOUNT_PLACEHOLDER_SHA256, EXPECTED_USER_SHA256)),
+    ('LOGIN_PASSWORD_FIELD', (LOGIN_PASSWORD_PLACEHOLDER_SHA256,)),
+    ('LOGIN_SUBMIT', tuple(LOGIN_SUBMIT_SHA256_VARIANTS)),
+    ('SERVER_PICKER_TITLE', (SERVER_PICKER_TITLE_SHA256,)),
+)
 # Use the explicitly requested priority; visit each supported line at most once.
 PREFERRED_SERVERS = ('精品3', '精品1', '精品2', '优化1', '精品5')
 USERNAME = ''
@@ -649,10 +669,16 @@ def wait_for_account_ui(timeout=APP_UI_READY_TIMEOUT, post_login=False):
     OCR_LOGIN_FORM_PATH = None
     deadline = time.monotonic() + max(0.0, timeout)
     last_error_class = ''
+    last_ui = None
+    last_state = 'NOT_READ'
+    last_overlay = 'NOT_CHECKED'
+    loop_count = 0
+    exception_count = 0
     my_navigation_tapped = False
     guest_login_tapped = False
     startup_route_tapped = False
     while True:
+        loop_count += 1
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
@@ -660,11 +686,14 @@ def wait_for_account_ui(timeout=APP_UI_READY_TIMEOUT, post_login=False):
         try:
             ui = p.read_ui(timeout=call_timeout)
             state = classify_account_ui(ui)
+            last_ui = ui
+            last_state = state if state in APP_UI_DIAGNOSTIC_STATES else 'UNKNOWN'
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
             image_path = capture_private_screenshot('00-ui-ad-overlay-scan', timeout=min(8, remaining))
             overlay = inspect_ad_popup(ui, image_path, deadline=deadline)
+            last_overlay = overlay if overlay in APP_UI_DIAGNOSTIC_OVERLAYS else 'UNKNOWN'
             if overlay != 'CLEAR':
                 if overlay == 'WAIT':
                     time.sleep(min(CHECKIN_POLL_INTERVAL, max(0.05, remaining)))
@@ -715,6 +744,7 @@ def wait_for_account_ui(timeout=APP_UI_READY_TIMEOUT, post_login=False):
                     if OCR_LOGIN_FORM_PATH:
                         return None, 'LOGIN_FORM_OCR'
         except Exception as exc:
+            exception_count += 1
             last_error_class = type(exc).__name__
             try:
                 remaining = deadline - time.monotonic()
@@ -770,6 +800,7 @@ def wait_for_account_ui(timeout=APP_UI_READY_TIMEOUT, post_login=False):
                         if OCR_LOGIN_FORM_PATH:
                             return None, 'LOGIN_FORM_OCR'
             except Exception as navigation_exc:
+                exception_count += 1
                 last_error_class = type(navigation_exc).__name__
         remaining = deadline - time.monotonic()
         if remaining > 0:
@@ -777,6 +808,22 @@ def wait_for_account_ui(timeout=APP_UI_READY_TIMEOUT, post_login=False):
     print('APP_UI_WAIT=TIMEOUT', flush=True)
     if last_error_class:
         print('APP_UI_LAST_ERROR_CLASS=' + last_error_class, flush=True)
+    image_path = capture_private_screenshot('00-app-ui-unknown')
+    write_app_ui_diagnostic(
+        image_path=image_path,
+        root=last_ui,
+        last_state=last_state,
+        overlay_state=last_overlay,
+        last_error_class=last_error_class,
+        loop_count=loop_count,
+        exception_count=exception_count,
+        post_login=post_login,
+        navigation_tapped={
+            'startup_route': startup_route_tapped,
+            'guest_login': guest_login_tapped,
+            'my_tab': my_navigation_tapped,
+        },
+    )
     return None, 'UNKNOWN'
 
 
@@ -880,6 +927,93 @@ def private_ocr_lines(image_path, psm='11', region=None, timeout=10):
         return lines
     except (ImportError, OSError, subprocess.SubprocessError, struct.error, csv.Error):
         return []
+
+
+def _app_ui_tree_metadata(root):
+    if root is None:
+        return {'available': False, 'node_count': 0, 'structure_sha256': None}
+    try:
+        nodes = list(root.iter())
+        structure = []
+        for node in nodes:
+            resource_id = node.get('resource-id', '')
+            resource_suffix = resource_id.rsplit('/', 1)[-1] if resource_id else ''
+            structure.append('|'.join((
+                node.tag or '', node.get('class', ''), resource_suffix,
+                node.get('clickable', ''), node.get('enabled', ''), node.get('visible-to-user', ''),
+            )))
+        digest = hashlib.sha256('\n'.join(structure).encode('utf-8')).hexdigest()
+        return {'available': True, 'node_count': len(nodes), 'structure_sha256': digest}
+    except Exception:
+        return {'available': False, 'node_count': 0, 'structure_sha256': None}
+
+
+def _private_screenshot_metadata(image_path):
+    if not image_path or not Path(image_path).is_file():
+        return {'available': False, 'byte_length': 0, 'sha256': None, 'dimensions': None}
+    try:
+        image = Path(image_path).read_bytes()
+        dimensions = None
+        if image.startswith(b'\x89PNG\r\n\x1a\n') and len(image) >= 24:
+            dimensions = list(struct.unpack('>II', image[16:24]))
+        return {
+            'available': True,
+            'byte_length': len(image),
+            'sha256': hashlib.sha256(image).hexdigest(),
+            'dimensions': dimensions,
+        }
+    except OSError:
+        return {'available': False, 'byte_length': 0, 'sha256': None, 'dimensions': None}
+
+
+def write_app_ui_diagnostic(image_path, root, last_state, overlay_state, last_error_class,
+                            loop_count, exception_count, post_login, navigation_tapped):
+    """Write only allowlisted, non-text UI diagnostics into the encrypted evidence directory."""
+    state = last_state if last_state in APP_UI_DIAGNOSTIC_STATES else 'UNKNOWN'
+    overlay = overlay_state if overlay_state in APP_UI_DIAGNOSTIC_OVERLAYS else 'UNKNOWN'
+    if last_error_class and re.fullmatch(r'[A-Za-z][A-Za-z0-9_]{0,63}', str(last_error_class)):
+        error_class = str(last_error_class)
+    else:
+        error_class = None
+    try:
+        ocr_lines = private_ocr_lines(image_path, timeout=3) if image_path else []
+    except Exception:
+        ocr_lines = []
+    found_digests = {digest for digest, _ in ocr_lines}
+    recognized = [
+        label for label, digests in APP_UI_DIAGNOSTIC_FINGERPRINTS
+        if found_digests.intersection(digests)
+    ]
+    navigation_tapped = navigation_tapped if isinstance(navigation_tapped, dict) else {}
+    diagnostic = {
+        'schema_version': 1,
+        'stop_reason': 'APP_UI_WAIT_TIMEOUT_UNKNOWN',
+        'last_ui_state': state,
+        'last_overlay_state': overlay,
+        'post_login_wait': bool(post_login),
+        'loop_count': max(0, int(loop_count)),
+        'exception_count': max(0, int(exception_count)),
+        'last_error_class': error_class,
+        'navigation_tapped': {
+            'startup_route': bool(navigation_tapped.get('startup_route')),
+            'guest_login': bool(navigation_tapped.get('guest_login')),
+            'my_tab': bool(navigation_tapped.get('my_tab')),
+        },
+        'checkin_button_tap_attempted': False,
+        'ui_tree': _app_ui_tree_metadata(root),
+        'screenshot': _private_screenshot_metadata(image_path),
+        'recognized_fingerprints': recognized,
+        'ocr_line_count': len(ocr_lines),
+    }
+    try:
+        (BASE / '00-app-ui-diagnostic.json').write_text(
+            json.dumps(diagnostic, ensure_ascii=False, sort_keys=True) + '\n', encoding='utf-8'
+        )
+        print('APP_UI_DIAGNOSTIC=RECORDED', flush=True)
+        return True
+    except (OSError, TypeError, ValueError):
+        print('APP_UI_DIAGNOSTIC=WRITE_FAILED', flush=True)
+        return False
 
 
 def lines_in_region(lines, digest, region):
@@ -1690,8 +1824,6 @@ def main():
             SUMMARY_RESULT_CODE = 'STOP_IDENTITY_UNVERIFIED'
             print('RESULT=STOP_ACCOUNT_IDENTITY_UNVERIFIED_NO_CHECKIN')
         else:
-            if state == 'UNKNOWN':
-                capture_private_screenshot('00-app-ui-unknown')
             SUMMARY_RESULT_CODE = 'STOP_APP_UI_UNKNOWN'
             print('RESULT=STOP_APP_UI_UNKNOWN_NO_CHECKIN')
         return 1
