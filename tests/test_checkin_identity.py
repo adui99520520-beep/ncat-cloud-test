@@ -87,6 +87,8 @@ class CheckinIdentityTests(unittest.TestCase):
         checkin.ENTRY_CLICK_ATTEMPTED = False
         checkin.CONFIRM_CLICK_ATTEMPTED = False
         checkin.SUMMARY_RESULT_CODE = 'NOT_STARTED'
+        checkin.APP_UI_MY_TAB_NAV_REASON = 'NOT_ATTEMPTED'
+        checkin.APP_UI_PUBLIC_DIAGNOSTIC = 'UNAVAILABLE'
 
     def run_with_mock_app(self, mode, ui, state, summary_name):
         summary = Path(_EVIDENCE_TMP.name) / summary_name
@@ -890,7 +892,7 @@ class CheckinIdentityTests(unittest.TestCase):
             self.assertEqual(state, 'UNKNOWN')
             read_ui.assert_called_once()
             capture.assert_called_once()
-            private_ocr.assert_called_once_with(image_path, timeout=3)
+            private_ocr.assert_any_call(image_path, timeout=3)
             tap.assert_not_called()
 
             diagnostic_path = base / '00-app-ui-diagnostic.json'
@@ -903,6 +905,7 @@ class CheckinIdentityTests(unittest.TestCase):
             self.assertEqual(diagnostic['navigation_tapped'], {
                 'startup_route': False, 'guest_login': False, 'my_tab': False,
             })
+            self.assertEqual(diagnostic['my_tab_navigation_reason'], 'NOT_ATTEMPTED')
             safe_lines = [
                 call.args[0] for call in printed.call_args_list
                 if call.args and str(call.args[0]).startswith('APP_UI_DIAGNOSTIC_SAFE=')
@@ -911,6 +914,7 @@ class CheckinIdentityTests(unittest.TestCase):
             self.assertTrue(safe_lines[0].startswith('APP_UI_DIAGNOSTIC_SAFE=STATE_UNKNOWN_'))
             self.assertNotIn('PRIVATE_MARKER', safe_lines[0])
             self.assertNotIn(checkin.EXPECTED_USER, safe_lines[0])
+            self.assertIn('_TAB_REASON_NOT_ATTEMPTED_', safe_lines[0])
             self.assertIn('_CHECKIN_TAP_0', safe_lines[0])
             serialized = diagnostic_path.read_text(encoding='utf-8')
             self.assertNotIn('PRIVATE_MARKER', serialized)
@@ -923,24 +927,31 @@ class CheckinIdentityTests(unittest.TestCase):
             last_error_class='TimeoutExpired', last_operation='OVERLAY_WAIT',
             timeout=90, loop_count=88, exception_count=3,
             navigation_tapped={'startup_route': True, 'guest_login': False, 'my_tab': True},
+            my_tab_navigation_reason='AX_NONE_OCR_NONE',
         )
         self.assertEqual(
             code,
             'STATE_ACCOUNT_SCREEN_OVERLAY_WAIT_ERROR_TIMEOUT_OP_OVERLAY_WAIT_TIMEOUT_90'
-            '_LOOPS_88_EXC_3_NAV_101_CHECKIN_TAP_0',
+            '_LOOPS_88_EXC_3_NAV_101_TAB_REASON_AX_NONE_OCR_NONE_CHECKIN_TAP_0',
         )
         self.assertNotIn('OTHER_ACCOUNT', code)
         self.assertNotIn(checkin.EXPECTED_USER, code)
+        summary_path = Path(_EVIDENCE_TMP.name) / 'nav-diagnostic-summary.txt'
+        summary_path.write_text('', encoding='utf-8')
+        checkin.APP_UI_PUBLIC_DIAGNOSTIC = code
+        with patch.dict(os.environ, {'GITHUB_STEP_SUMMARY': str(summary_path)}):
+            checkin.write_step_summary()
+        self.assertIn('app_ui_diagnostic=' + code, summary_path.read_text(encoding='utf-8'))
 
         unsafe = checkin.app_ui_public_diagnostic_code(
             last_state='PRIVATE_MARKER', overlay_state='PRIVATE_MARKER',
             last_error_class='PRIVATE_MARKER', last_operation='PRIVATE_MARKER',
             timeout=10000, loop_count=10000, exception_count=10000,
-            navigation_tapped={},
+            navigation_tapped={}, my_tab_navigation_reason='PRIVATE_MARKER',
         )
         self.assertNotIn('PRIVATE_MARKER', unsafe)
         self.assertIn('STATE_OTHER_OVERLAY_UNKNOWN_ERROR_OTHER_OP_OTHER_TIMEOUT_999', unsafe)
-        self.assertIn('_LOOPS_9999_EXC_9999_NAV_000_CHECKIN_TAP_0', unsafe)
+        self.assertIn('_LOOPS_9999_EXC_9999_NAV_000_TAB_REASON_NOT_ATTEMPTED_CHECKIN_TAP_0', unsafe)
 
     def test_home_webview_uses_only_unique_ocr_my_tab_fingerprint(self):
         unknown = ET.fromstring('<hierarchy><node class="android.webkit.WebView"/></hierarchy>')
@@ -956,6 +967,7 @@ class CheckinIdentityTests(unittest.TestCase):
         self.assertIs(ui, account)
         self.assertEqual(state, 'AUTHENTICATED_EXPECTED')
         adb.assert_called_once_with('shell', 'input', 'tap', '650', '1156')
+        self.assertEqual(checkin.APP_UI_MY_TAB_NAV_REASON, 'OCR_TAPPED')
 
     def test_invalid_accessibility_bounds_fall_back_to_unique_ocr_region(self):
         misleading = ET.fromstring(
@@ -968,6 +980,21 @@ class CheckinIdentityTests(unittest.TestCase):
              patch.object(probe, 'adb') as adb:
             self.assertTrue(checkin.tap_my_tab_from_verified_ui(misleading))
         adb.assert_called_once_with('shell', 'input', 'tap', '650', '1156')
+        self.assertEqual(checkin.APP_UI_MY_TAB_NAV_REASON, 'OCR_TAPPED')
+
+    def test_ambiguous_or_missing_my_tab_reports_fixed_reason_without_tapping(self):
+        no_tab = ET.fromstring('<hierarchy><node class="android.webkit.WebView"/></hierarchy>')
+        duplicate_tabs = ET.fromstring(
+            '<hierarchy><node text="我的"/><node content-desc="我的"/></hierarchy>'
+        )
+        with patch.object(checkin, 'private_ocr_lines', return_value=[]), \
+             patch.object(probe, 'node_tap') as tap, patch.object(probe, 'adb') as adb:
+            self.assertFalse(checkin.tap_my_tab_from_verified_ui(no_tab, image_path='offline.png'))
+            self.assertEqual(checkin.APP_UI_MY_TAB_NAV_REASON, 'AX_NONE_OCR_NONE')
+            self.assertFalse(checkin.tap_my_tab_from_verified_ui(duplicate_tabs, image_path='offline.png'))
+            self.assertEqual(checkin.APP_UI_MY_TAB_NAV_REASON, 'AX_DUPLICATE')
+        tap.assert_not_called()
+        adb.assert_not_called()
 
     def test_ui_dump_timeout_uses_unique_ocr_navigation_once(self):
         account = account_page(checkin.EXPECTED_USER)

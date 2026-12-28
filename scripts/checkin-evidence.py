@@ -82,6 +82,13 @@ APP_UI_PUBLIC_OPERATIONS = frozenset((
     'GUEST_LOGIN_NAV', 'MY_TAB_NAV', 'RECOVERY_SCREENSHOT', 'RECOVERY_OVERLAY',
     'RECOVERY_WAIT', 'RECOVERY_DISMISS', 'OTHER',
 ))
+APP_UI_PUBLIC_MY_TAB_NAV_REASONS = frozenset((
+    'NOT_ATTEMPTED', 'AX_DUPLICATE', 'AX_TAP_ERROR', 'AX_TAPPED', 'OCR_ERROR',
+    'OCR_NONE', 'OCR_MULTI', 'OCR_TAP_ERROR', 'OCR_TAPPED',
+    'AX_NONE_OCR_ERROR', 'AX_NONE_OCR_NONE', 'AX_NONE_OCR_MULTI',
+    'AX_BOUNDS_OCR_ERROR', 'AX_BOUNDS_OCR_NONE', 'AX_BOUNDS_OCR_MULTI',
+    'AX_REGION_OCR_ERROR', 'AX_REGION_OCR_NONE', 'AX_REGION_OCR_MULTI',
+))
 APP_UI_PUBLIC_ERROR_CATEGORIES = {
     'TimeoutError': 'TIMEOUT', 'TimeoutExpired': 'TIMEOUT',
     'CalledProcessError': 'PROCESS', 'FileNotFoundError': 'IO', 'PermissionError': 'IO',
@@ -129,6 +136,7 @@ SUMMARY_RESULT_CODES = frozenset((
     'CHECKIN_COMPLETE', 'CHECKIN_STOP', 'STOP_ERROR', 'STOP_NETWORK_IO_EXHAUSTED',
 ))
 APP_UI_PUBLIC_DIAGNOSTIC = 'UNAVAILABLE'
+APP_UI_MY_TAB_NAV_REASON = 'NOT_ATTEMPTED'
 
 
 def identity_summary_code(state):
@@ -167,7 +175,11 @@ def write_step_summary():
         r'_OP_(?:NOT_STARTED|UI_READ|UI_CLASSIFY|SCREENSHOT|OVERLAY_INSPECT|OVERLAY_WAIT|'
         r'IMMERSIVE_DISMISS|STARTUP_ROUTE_SELECT|VERIFY_OCR|LOGIN_FORM_OCR|GUEST_LOGIN_NAV|'
         r'MY_TAB_NAV|RECOVERY_SCREENSHOT|RECOVERY_OVERLAY|RECOVERY_WAIT|RECOVERY_DISMISS|OTHER)'
-        r'_TIMEOUT_[0-9]{1,3}_LOOPS_[0-9]{1,4}_EXC_[0-9]{1,4}_NAV_[01]{3}_CHECKIN_TAP_0'
+        r'_TIMEOUT_[0-9]{1,3}_LOOPS_[0-9]{1,4}_EXC_[0-9]{1,4}_NAV_[01]{3}'
+        r'_TAB_REASON_(?:NOT_ATTEMPTED|AX_DUPLICATE|AX_TAP_ERROR|AX_TAPPED|OCR_ERROR|OCR_NONE|'
+        r'OCR_MULTI|OCR_TAP_ERROR|OCR_TAPPED|AX_NONE_OCR_ERROR|AX_NONE_OCR_NONE|AX_NONE_OCR_MULTI|'
+        r'AX_BOUNDS_OCR_ERROR|AX_BOUNDS_OCR_NONE|AX_BOUNDS_OCR_MULTI|AX_REGION_OCR_ERROR|'
+        r'AX_REGION_OCR_NONE|AX_REGION_OCR_MULTI)_CHECKIN_TAP_0'
     )
     diagnostic = APP_UI_PUBLIC_DIAGNOSTIC
     if not re.fullmatch(diagnostic_pattern, diagnostic):
@@ -628,32 +640,56 @@ def verification_required_ocr(image_path, timeout=10):
 
 def tap_my_tab_from_verified_ui(ui, image_path=None, timeout=10):
     """Navigate only via one exact accessibility label or its OCR fingerprint."""
+    global APP_UI_MY_TAB_NAV_REASON
     my_tabs = p.exact_text_nodes(ui, '我的') if ui is not None else []
+    accessibility_result = 'AX_NONE'
+    if len(my_tabs) > 1:
+        APP_UI_MY_TAB_NAV_REASON = 'AX_DUPLICATE'
+        return False
     if len(my_tabs) == 1:
         bounds = node_bounds(my_tabs[0])
-        if bounds and (
+        if not bounds:
+            accessibility_result = 'AX_BOUNDS'
+        elif (
             MY_TAB_REGION[0] <= bounds[0] < bounds[2] <= MY_TAB_REGION[2]
             and MY_TAB_REGION[1] <= bounds[1] < bounds[3] <= MY_TAB_REGION[3]
         ):
+            APP_UI_MY_TAB_NAV_REASON = 'AX_TAP_ERROR'
             p.node_tap(my_tabs[0])
+            APP_UI_MY_TAB_NAV_REASON = 'AX_TAPPED'
             return True
-    elif my_tabs:
-        return False
+        else:
+            accessibility_result = 'AX_REGION'
     capture_budget = min(8, max(0.1, timeout / 2))
     if image_path is None:
         image_path = capture_private_screenshot('00-home-navigation', timeout=capture_budget)
-    return tap_my_tab_from_screenshot(image_path, timeout=max(0.1, timeout - capture_budget))
+    return tap_my_tab_from_screenshot(
+        image_path, timeout=max(0.1, timeout - capture_budget),
+        accessibility_result=accessibility_result,
+    )
 
 
-def tap_my_tab_from_screenshot(image_path, timeout=10):
+def tap_my_tab_from_screenshot(image_path, timeout=10, accessibility_result=None):
+    global APP_UI_MY_TAB_NAV_REASON
+    prefixes = {'AX_NONE', 'AX_BOUNDS', 'AX_REGION'}
+    accessibility_result = accessibility_result if accessibility_result in prefixes else None
+    APP_UI_MY_TAB_NAV_REASON = (
+        accessibility_result + '_OCR_ERROR' if accessibility_result else 'OCR_ERROR'
+    )
     matches = lines_in_region(
         private_ocr_lines(image_path, timeout=max(0.1, timeout)), MY_TAB_SHA256, MY_TAB_REGION
     )
     if len(matches) != 1:
+        suffix = 'OCR_NONE' if not matches else 'OCR_MULTI'
+        APP_UI_MY_TAB_NAV_REASON = (
+            accessibility_result + '_' + suffix if accessibility_result else suffix
+        )
         return False
     left, top, right, bottom = matches[0]
+    APP_UI_MY_TAB_NAV_REASON = 'OCR_TAP_ERROR'
     p.adb('shell', 'input', 'tap', str((left + right) // 2), str((top + bottom) // 2))
     print('APP_UI_MY_TAB_NAVIGATION=OCR_CLICKED', flush=True)
+    APP_UI_MY_TAB_NAV_REASON = 'OCR_TAPPED'
     return True
 
 
@@ -690,9 +726,10 @@ def tap_guest_login_and_capture(image_path, timeout=10):
 
 def wait_for_account_ui(timeout=APP_UI_READY_TIMEOUT, post_login=False):
     """Wait only a bounded time for an unambiguous account or login UI."""
-    global OCR_LOGIN_FORM_PATH, APP_UI_PUBLIC_DIAGNOSTIC
+    global OCR_LOGIN_FORM_PATH, APP_UI_PUBLIC_DIAGNOSTIC, APP_UI_MY_TAB_NAV_REASON
     OCR_LOGIN_FORM_PATH = None
     APP_UI_PUBLIC_DIAGNOSTIC = 'UNAVAILABLE'
+    APP_UI_MY_TAB_NAV_REASON = 'NOT_ATTEMPTED'
     deadline = time.monotonic() + max(0.0, timeout)
     last_error_class = ''
     last_ui = None
@@ -868,7 +905,7 @@ def wait_for_account_ui(timeout=APP_UI_READY_TIMEOUT, post_login=False):
             'startup_route': startup_route_tapped,
             'guest_login': guest_login_tapped,
             'my_tab': my_navigation_tapped,
-        },
+        }, my_tab_navigation_reason=APP_UI_MY_TAB_NAV_REASON,
     )
     print('APP_UI_DIAGNOSTIC_SAFE=' + APP_UI_PUBLIC_DIAGNOSTIC, flush=True)
     image_path = capture_private_screenshot('00-app-ui-unknown')
@@ -1038,7 +1075,8 @@ def _public_diagnostic_count(value, maximum):
 
 
 def app_ui_public_diagnostic_code(last_state, overlay_state, last_error_class, last_operation,
-                                  timeout, loop_count, exception_count, navigation_tapped):
+                                  timeout, loop_count, exception_count, navigation_tapped,
+                                  my_tab_navigation_reason='NOT_ATTEMPTED'):
     """Return fixed non-identifying categories and bounded counts for public run summaries."""
     if last_state in ('NOT_READ', 'UNKNOWN'):
         state = last_state
@@ -1063,6 +1101,10 @@ def app_ui_public_diagnostic_code(last_state, overlay_state, last_error_class, l
         '1' if navigation_tapped.get(key) else '0'
         for key in ('startup_route', 'guest_login', 'my_tab')
     )
+    tab_reason = (
+        my_tab_navigation_reason
+        if my_tab_navigation_reason in APP_UI_PUBLIC_MY_TAB_NAV_REASONS else 'NOT_ATTEMPTED'
+    )
     timeout_seconds = _public_diagnostic_count(timeout, 999)
     loops = _public_diagnostic_count(loop_count, 9999)
     exceptions = _public_diagnostic_count(exception_count, 9999)
@@ -1070,7 +1112,7 @@ def app_ui_public_diagnostic_code(last_state, overlay_state, last_error_class, l
         'STATE_' + state + '_OVERLAY_' + overlay + '_ERROR_' + error +
         '_OP_' + operation + '_TIMEOUT_' + str(timeout_seconds) +
         '_LOOPS_' + str(loops) + '_EXC_' + str(exceptions) +
-        '_NAV_' + nav_bits + '_CHECKIN_TAP_0'
+        '_NAV_' + nav_bits + '_TAB_REASON_' + tab_reason + '_CHECKIN_TAP_0'
     )
 
 
@@ -1107,6 +1149,10 @@ def write_app_ui_diagnostic(image_path, root, last_state, overlay_state, last_er
             'guest_login': bool(navigation_tapped.get('guest_login')),
             'my_tab': bool(navigation_tapped.get('my_tab')),
         },
+        'my_tab_navigation_reason': (
+            APP_UI_MY_TAB_NAV_REASON
+            if APP_UI_MY_TAB_NAV_REASON in APP_UI_PUBLIC_MY_TAB_NAV_REASONS else 'NOT_ATTEMPTED'
+        ),
         'checkin_button_tap_attempted': False,
         'ui_tree': _app_ui_tree_metadata(root),
         'screenshot': _private_screenshot_metadata(image_path),
