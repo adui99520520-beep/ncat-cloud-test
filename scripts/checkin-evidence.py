@@ -76,6 +76,17 @@ APP_UI_DIAGNOSTIC_STATES = frozenset((
     'LOGIN_FORM_OCR', 'LOGGED_OUT', 'VERIFICATION_REQUIRED', 'AUTHENTICATED',
 ))
 APP_UI_DIAGNOSTIC_OVERLAYS = frozenset(('NOT_CHECKED', 'CLEAR', 'WAIT', 'DISMISSED', 'UNKNOWN'))
+APP_UI_PUBLIC_OPERATIONS = frozenset((
+    'NOT_STARTED', 'UI_READ', 'UI_CLASSIFY', 'SCREENSHOT', 'OVERLAY_INSPECT', 'OVERLAY_WAIT',
+    'IMMERSIVE_DISMISS', 'STARTUP_ROUTE_SELECT', 'VERIFY_OCR', 'LOGIN_FORM_OCR',
+    'GUEST_LOGIN_NAV', 'MY_TAB_NAV', 'RECOVERY_SCREENSHOT', 'RECOVERY_OVERLAY',
+    'RECOVERY_WAIT', 'RECOVERY_DISMISS', 'OTHER',
+))
+APP_UI_PUBLIC_ERROR_CATEGORIES = {
+    'TimeoutError': 'TIMEOUT', 'TimeoutExpired': 'TIMEOUT',
+    'CalledProcessError': 'PROCESS', 'FileNotFoundError': 'IO', 'PermissionError': 'IO',
+    'ConnectionError': 'IO', 'OSError': 'IO', 'RuntimeError': 'RUNTIME',
+}
 APP_UI_DIAGNOSTIC_FINGERPRINTS = (
     ('STARTUP_ROUTE', (STARTUP_ROUTE_SHA256,)),
     ('IMMERSIVE_TITLE', (IMMERSIVE_TITLE_SHA256,)),
@@ -117,6 +128,7 @@ SUMMARY_RESULT_CODES = frozenset((
     'ALREADY_CHECKED_IN', 'VERIFY_STATUS_AVAILABLE', 'CHECKIN_IN_PROGRESS',
     'CHECKIN_COMPLETE', 'CHECKIN_STOP', 'STOP_ERROR', 'STOP_NETWORK_IO_EXHAUSTED',
 ))
+APP_UI_PUBLIC_DIAGNOSTIC = 'UNAVAILABLE'
 
 
 def identity_summary_code(state):
@@ -148,6 +160,18 @@ def write_step_summary():
             if len(routes) == len(ALLOWED_SERVERS) + 1:
                 break
     result = SUMMARY_RESULT_CODE if SUMMARY_RESULT_CODE in SUMMARY_RESULT_CODES else 'UNKNOWN'
+    diagnostic_pattern = (
+        r'STATE_(?:NOT_READ|UNKNOWN|ACCOUNT_SCREEN|LOGIN_SCREEN|IDENTITY_GATE|OTHER)'
+        r'_OVERLAY_(?:NOT_CHECKED|CLEAR|WAIT|DISMISSED|UNKNOWN)'
+        r'_ERROR_(?:NONE|TIMEOUT|PROCESS|IO|RUNTIME|OTHER)'
+        r'_OP_(?:NOT_STARTED|UI_READ|UI_CLASSIFY|SCREENSHOT|OVERLAY_INSPECT|OVERLAY_WAIT|'
+        r'IMMERSIVE_DISMISS|STARTUP_ROUTE_SELECT|VERIFY_OCR|LOGIN_FORM_OCR|GUEST_LOGIN_NAV|'
+        r'MY_TAB_NAV|RECOVERY_SCREENSHOT|RECOVERY_OVERLAY|RECOVERY_WAIT|RECOVERY_DISMISS|OTHER)'
+        r'_TIMEOUT_[0-9]{1,3}_LOOPS_[0-9]{1,4}_EXC_[0-9]{1,4}_NAV_[01]{3}_CHECKIN_TAP_0'
+    )
+    diagnostic = APP_UI_PUBLIC_DIAGNOSTIC
+    if not re.fullmatch(diagnostic_pattern, diagnostic):
+        diagnostic = 'UNAVAILABLE'
     lines = (
         'mode=' + mode,
         'identity_status=' + identity,
@@ -156,6 +180,7 @@ def write_step_summary():
         'entry_click_attempted=' + ('yes' if ENTRY_CLICK_ATTEMPTED else 'no'),
         'confirmation_click_attempted=' + ('yes' if CONFIRM_CLICK_ATTEMPTED else 'no'),
         'result_code=' + result,
+        'app_ui_diagnostic=' + diagnostic,
     )
     try:
         with open(summary_path, 'a', encoding='utf-8') as output:
@@ -665,13 +690,15 @@ def tap_guest_login_and_capture(image_path, timeout=10):
 
 def wait_for_account_ui(timeout=APP_UI_READY_TIMEOUT, post_login=False):
     """Wait only a bounded time for an unambiguous account or login UI."""
-    global OCR_LOGIN_FORM_PATH
+    global OCR_LOGIN_FORM_PATH, APP_UI_PUBLIC_DIAGNOSTIC
     OCR_LOGIN_FORM_PATH = None
+    APP_UI_PUBLIC_DIAGNOSTIC = 'UNAVAILABLE'
     deadline = time.monotonic() + max(0.0, timeout)
     last_error_class = ''
     last_ui = None
     last_state = 'NOT_READ'
     last_overlay = 'NOT_CHECKED'
+    last_operation = 'NOT_STARTED'
     loop_count = 0
     exception_count = 0
     my_navigation_tapped = False
@@ -684,26 +711,33 @@ def wait_for_account_ui(timeout=APP_UI_READY_TIMEOUT, post_login=False):
             break
         call_timeout = max(0.1, min(APP_UI_COMMAND_TIMEOUT, remaining / 2))
         try:
+            last_operation = 'UI_READ'
             ui = p.read_ui(timeout=call_timeout)
+            last_operation = 'UI_CLASSIFY'
             state = classify_account_ui(ui)
             last_ui = ui
             last_state = state if state in APP_UI_DIAGNOSTIC_STATES else 'UNKNOWN'
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
+            last_operation = 'SCREENSHOT'
             image_path = capture_private_screenshot('00-ui-ad-overlay-scan', timeout=min(8, remaining))
+            last_operation = 'OVERLAY_INSPECT'
             overlay = inspect_ad_popup(ui, image_path, deadline=deadline)
             last_overlay = overlay if overlay in APP_UI_DIAGNOSTIC_OVERLAYS else 'UNKNOWN'
             if overlay != 'CLEAR':
                 if overlay == 'WAIT':
+                    last_operation = 'OVERLAY_WAIT'
                     time.sleep(min(CHECKIN_POLL_INTERVAL, max(0.05, remaining)))
                 continue
+            last_operation = 'IMMERSIVE_DISMISS'
             if dismiss_immersive_confirmation(image_path=image_path, deadline=deadline):
                 continue
             if state == 'UNKNOWN' and not startup_route_tapped:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
+                last_operation = 'STARTUP_ROUTE_SELECT'
                 startup_route_tapped = select_startup_route_from_screenshot(image_path, timeout=remaining)
                 if startup_route_tapped:
                     continue
@@ -713,17 +747,21 @@ def wait_for_account_ui(timeout=APP_UI_READY_TIMEOUT, post_login=False):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
-                if post_login and verification_required_ocr(image_path, timeout=remaining):
-                    return None, 'VERIFICATION_REQUIRED'
+                if post_login:
+                    last_operation = 'VERIFY_OCR'
+                    if verification_required_ocr(image_path, timeout=remaining):
+                        return None, 'VERIFICATION_REQUIRED'
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
+                last_operation = 'LOGIN_FORM_OCR'
                 if login_form_ocr_controls(image_path, timeout=remaining):
                     OCR_LOGIN_FORM_PATH = image_path
                     return None, 'LOGIN_FORM_OCR'
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
+                last_operation = 'GUEST_LOGIN_NAV'
                 guest_login_tapped = tap_guest_login_and_capture(image_path, timeout=remaining)
                 if OCR_LOGIN_FORM_PATH:
                     return None, 'LOGIN_FORM_OCR'
@@ -731,15 +769,18 @@ def wait_for_account_ui(timeout=APP_UI_READY_TIMEOUT, post_login=False):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
+                last_operation = 'MY_TAB_NAV'
                 my_navigation_tapped = tap_my_tab_from_verified_ui(ui, timeout=remaining)
                 if my_navigation_tapped:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         break
+                    last_operation = 'SCREENSHOT'
                     image_path = capture_private_screenshot('00-after-my-tab', timeout=min(8, max(0.1, remaining / 2)))
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         break
+                    last_operation = 'GUEST_LOGIN_NAV'
                     guest_login_tapped = tap_guest_login_and_capture(image_path, timeout=remaining)
                     if OCR_LOGIN_FORM_PATH:
                         return None, 'LOGIN_FORM_OCR'
@@ -750,29 +791,37 @@ def wait_for_account_ui(timeout=APP_UI_READY_TIMEOUT, post_login=False):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
+                last_operation = 'RECOVERY_SCREENSHOT'
                 image_path = capture_private_screenshot('00-login-navigation', timeout=min(8, remaining))
+                last_operation = 'RECOVERY_OVERLAY'
                 overlay = inspect_ad_popup(None, image_path, deadline=deadline)
                 if overlay != 'CLEAR':
                     if overlay == 'WAIT':
+                        last_operation = 'RECOVERY_WAIT'
                         time.sleep(min(CHECKIN_POLL_INTERVAL, max(0.05, remaining)))
                     continue
+                last_operation = 'RECOVERY_DISMISS'
                 if dismiss_immersive_confirmation(image_path=image_path, deadline=deadline):
                     continue
                 if not startup_route_tapped:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         break
+                    last_operation = 'STARTUP_ROUTE_SELECT'
                     startup_route_tapped = select_startup_route_from_screenshot(image_path, timeout=remaining)
                     if startup_route_tapped:
                         continue
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
-                if post_login and verification_required_ocr(image_path, timeout=remaining):
-                    return None, 'VERIFICATION_REQUIRED'
+                if post_login:
+                    last_operation = 'VERIFY_OCR'
+                    if verification_required_ocr(image_path, timeout=remaining):
+                        return None, 'VERIFICATION_REQUIRED'
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
+                last_operation = 'LOGIN_FORM_OCR'
                 if login_form_ocr_controls(image_path, timeout=remaining):
                     OCR_LOGIN_FORM_PATH = image_path
                     return None, 'LOGIN_FORM_OCR'
@@ -780,6 +829,7 @@ def wait_for_account_ui(timeout=APP_UI_READY_TIMEOUT, post_login=False):
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         break
+                    last_operation = 'GUEST_LOGIN_NAV'
                     guest_login_tapped = tap_guest_login_and_capture(image_path, timeout=remaining)
                     if OCR_LOGIN_FORM_PATH:
                         return None, 'LOGIN_FORM_OCR'
@@ -787,15 +837,18 @@ def wait_for_account_ui(timeout=APP_UI_READY_TIMEOUT, post_login=False):
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         break
+                    last_operation = 'MY_TAB_NAV'
                     my_navigation_tapped = tap_my_tab_from_screenshot(image_path, timeout=remaining)
                     if my_navigation_tapped:
                         remaining = deadline - time.monotonic()
                         if remaining <= 0:
                             break
+                        last_operation = 'SCREENSHOT'
                         image_path = capture_private_screenshot('00-after-my-tab', timeout=min(8, max(0.1, remaining / 2)))
                         remaining = deadline - time.monotonic()
                         if remaining <= 0:
                             break
+                        last_operation = 'GUEST_LOGIN_NAV'
                         guest_login_tapped = tap_guest_login_and_capture(image_path, timeout=remaining)
                         if OCR_LOGIN_FORM_PATH:
                             return None, 'LOGIN_FORM_OCR'
@@ -808,6 +861,16 @@ def wait_for_account_ui(timeout=APP_UI_READY_TIMEOUT, post_login=False):
     print('APP_UI_WAIT=TIMEOUT', flush=True)
     if last_error_class:
         print('APP_UI_LAST_ERROR_CLASS=' + last_error_class, flush=True)
+    APP_UI_PUBLIC_DIAGNOSTIC = app_ui_public_diagnostic_code(
+        last_state=last_state, overlay_state=last_overlay, last_error_class=last_error_class,
+        last_operation=last_operation, timeout=timeout, loop_count=loop_count,
+        exception_count=exception_count, navigation_tapped={
+            'startup_route': startup_route_tapped,
+            'guest_login': guest_login_tapped,
+            'my_tab': my_navigation_tapped,
+        },
+    )
+    print('APP_UI_DIAGNOSTIC_SAFE=' + APP_UI_PUBLIC_DIAGNOSTIC, flush=True)
     image_path = capture_private_screenshot('00-app-ui-unknown')
     write_app_ui_diagnostic(
         image_path=image_path,
@@ -964,6 +1027,51 @@ def _private_screenshot_metadata(image_path):
         }
     except OSError:
         return {'available': False, 'byte_length': 0, 'sha256': None, 'dimensions': None}
+
+
+def _public_diagnostic_count(value, maximum):
+    try:
+        number = int(round(float(value)))
+    except (TypeError, ValueError, OverflowError):
+        return maximum
+    return max(0, min(maximum, number))
+
+
+def app_ui_public_diagnostic_code(last_state, overlay_state, last_error_class, last_operation,
+                                  timeout, loop_count, exception_count, navigation_tapped):
+    """Return fixed non-identifying categories and bounded counts for public run summaries."""
+    if last_state in ('NOT_READ', 'UNKNOWN'):
+        state = last_state
+    elif last_state in (
+        'AUTHENTICATED_EXPECTED', 'AUTHENTICATED_OTHER_ACCOUNT',
+        'AUTHENTICATED_IDENTITY_UNVERIFIED', 'OTHER_EMAIL_VISIBLE', 'AUTHENTICATED',
+    ):
+        state = 'ACCOUNT_SCREEN'
+    elif last_state in ('LOGIN_FORM', 'LOGIN_FORM_OCR', 'LOGGED_OUT'):
+        state = 'LOGIN_SCREEN'
+    elif last_state == 'VERIFICATION_REQUIRED':
+        state = 'IDENTITY_GATE'
+    else:
+        state = 'OTHER'
+    overlay = overlay_state if overlay_state in APP_UI_DIAGNOSTIC_OVERLAYS else 'UNKNOWN'
+    error = APP_UI_PUBLIC_ERROR_CATEGORIES.get(
+        last_error_class, 'OTHER' if last_error_class else 'NONE'
+    )
+    operation = last_operation if last_operation in APP_UI_PUBLIC_OPERATIONS else 'OTHER'
+    navigation_tapped = navigation_tapped if isinstance(navigation_tapped, dict) else {}
+    nav_bits = ''.join(
+        '1' if navigation_tapped.get(key) else '0'
+        for key in ('startup_route', 'guest_login', 'my_tab')
+    )
+    timeout_seconds = _public_diagnostic_count(timeout, 999)
+    loops = _public_diagnostic_count(loop_count, 9999)
+    exceptions = _public_diagnostic_count(exception_count, 9999)
+    return (
+        'STATE_' + state + '_OVERLAY_' + overlay + '_ERROR_' + error +
+        '_OP_' + operation + '_TIMEOUT_' + str(timeout_seconds) +
+        '_LOOPS_' + str(loops) + '_EXC_' + str(exceptions) +
+        '_NAV_' + nav_bits + '_CHECKIN_TAP_0'
+    )
 
 
 def write_app_ui_diagnostic(image_path, root, last_state, overlay_state, last_error_class,
@@ -1773,6 +1881,7 @@ def main():
     global LOGIN_USERNAME_VERIFIED_THIS_RUN, INITIAL_STATUS_AVAILABLE, IDENTITY_BLOCKED
     global CHECKIN_MODE, SUMMARY_MODE, SUMMARY_IDENTITY_STATUS, SUMMARY_TODAY_STATUS
     global ENTRY_CLICK_ATTEMPTED, CONFIRM_CLICK_ATTEMPTED, SUMMARY_RESULT_CODE, CURRENT_LINE_UNVERIFIED
+    global APP_UI_PUBLIC_DIAGNOSTIC
     AUTHENTICATED = False
     EXPECTED_ACCOUNT_VERIFIED_THIS_RUN = False
     LOGIN_USERNAME_VERIFIED_THIS_RUN = False
@@ -1788,6 +1897,7 @@ def main():
     ENTRY_CLICK_ATTEMPTED = False
     CONFIRM_CLICK_ATTEMPTED = False
     SUMMARY_RESULT_CODE = 'NOT_STARTED'
+    APP_UI_PUBLIC_DIAGNOSTIC = 'UNAVAILABLE'
     raw_mode = os.environ.get('CHECKIN_MODE', 'checkin')
     if raw_mode not in ('checkin', 'verify'):
         CHECKIN_MODE = 'invalid'

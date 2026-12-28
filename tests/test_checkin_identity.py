@@ -270,6 +270,7 @@ class CheckinIdentityTests(unittest.TestCase):
             'entry_click_attempted=no',
             'confirmation_click_attempted=no',
             'result_code=VERIFY_STATUS_AVAILABLE',
+            'app_ui_diagnostic=UNAVAILABLE',
         ])
         joined = '\n'.join(summary)
         for forbidden in (
@@ -881,7 +882,8 @@ class CheckinIdentityTests(unittest.TestCase):
                  patch.object(checkin, 'capture_private_screenshot', return_value=image_path) as capture, \
                  patch.object(checkin, 'private_ocr_lines', return_value=ocr_lines) as private_ocr, \
                  patch.object(checkin.time, 'monotonic', side_effect=(0.0, 0.0, 1.0)), \
-                 patch.object(probe, 'node_tap') as tap:
+                 patch.object(probe, 'node_tap') as tap, \
+                 patch('builtins.print') as printed:
                 ui, state = checkin.wait_for_account_ui(timeout=1)
 
             self.assertIsNone(ui)
@@ -901,10 +903,44 @@ class CheckinIdentityTests(unittest.TestCase):
             self.assertEqual(diagnostic['navigation_tapped'], {
                 'startup_route': False, 'guest_login': False, 'my_tab': False,
             })
+            safe_lines = [
+                call.args[0] for call in printed.call_args_list
+                if call.args and str(call.args[0]).startswith('APP_UI_DIAGNOSTIC_SAFE=')
+            ]
+            self.assertEqual(len(safe_lines), 1)
+            self.assertTrue(safe_lines[0].startswith('APP_UI_DIAGNOSTIC_SAFE=STATE_UNKNOWN_'))
+            self.assertNotIn('PRIVATE_MARKER', safe_lines[0])
+            self.assertNotIn(checkin.EXPECTED_USER, safe_lines[0])
+            self.assertIn('_CHECKIN_TAP_0', safe_lines[0])
             serialized = diagnostic_path.read_text(encoding='utf-8')
             self.assertNotIn('PRIVATE_MARKER', serialized)
             self.assertNotIn(checkin.EXPECTED_USER, serialized)
             self.assertNotIn('a' * 64, serialized)
+
+    def test_public_ui_diagnostic_maps_account_state_and_rejects_raw_values(self):
+        code = checkin.app_ui_public_diagnostic_code(
+            last_state='AUTHENTICATED_OTHER_ACCOUNT', overlay_state='WAIT',
+            last_error_class='TimeoutExpired', last_operation='OVERLAY_WAIT',
+            timeout=90, loop_count=88, exception_count=3,
+            navigation_tapped={'startup_route': True, 'guest_login': False, 'my_tab': True},
+        )
+        self.assertEqual(
+            code,
+            'STATE_ACCOUNT_SCREEN_OVERLAY_WAIT_ERROR_TIMEOUT_OP_OVERLAY_WAIT_TIMEOUT_90'
+            '_LOOPS_88_EXC_3_NAV_101_CHECKIN_TAP_0',
+        )
+        self.assertNotIn('OTHER_ACCOUNT', code)
+        self.assertNotIn(checkin.EXPECTED_USER, code)
+
+        unsafe = checkin.app_ui_public_diagnostic_code(
+            last_state='PRIVATE_MARKER', overlay_state='PRIVATE_MARKER',
+            last_error_class='PRIVATE_MARKER', last_operation='PRIVATE_MARKER',
+            timeout=10000, loop_count=10000, exception_count=10000,
+            navigation_tapped={},
+        )
+        self.assertNotIn('PRIVATE_MARKER', unsafe)
+        self.assertIn('STATE_OTHER_OVERLAY_UNKNOWN_ERROR_OTHER_OP_OTHER_TIMEOUT_999', unsafe)
+        self.assertIn('_LOOPS_9999_EXC_9999_NAV_000_CHECKIN_TAP_0', unsafe)
 
     def test_home_webview_uses_only_unique_ocr_my_tab_fingerprint(self):
         unknown = ET.fromstring('<hierarchy><node class="android.webkit.WebView"/></hierarchy>')
