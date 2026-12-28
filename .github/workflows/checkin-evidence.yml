@@ -88,7 +88,7 @@ jobs:
         env:
           NCAT_USERNAME: ${{ secrets.NCAT_USERNAME }}
           NCAT_PASSWORD: ${{ secrets.NCAT_PASSWORD }}
-          RELAY_URL: https://18142-icrgdrsya0zh8vstz32mh-add72259.sg4.manus.computer
+          RELAY_URL: https://18142-icrgdrsya0zh8vstz32mh-bf718f71.sg4.manus.computer
           RELAY_AUD: cue-ncat-manual-20261224
         run: |
           set -euo pipefail
