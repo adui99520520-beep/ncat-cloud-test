@@ -88,6 +88,7 @@ class CheckinIdentityTests(unittest.TestCase):
         checkin.CONFIRM_CLICK_ATTEMPTED = False
         checkin.SUMMARY_RESULT_CODE = 'NOT_STARTED'
         checkin.APP_UI_MY_TAB_NAV_REASON = 'NOT_ATTEMPTED'
+        checkin.PRIVATE_OCR_LAST_STATUS = 'NOT_RUN'
         checkin.APP_UI_PUBLIC_DIAGNOSTIC = 'UNAVAILABLE'
 
     def run_with_mock_app(self, mode, ui, state, summary_name):
@@ -892,7 +893,8 @@ class CheckinIdentityTests(unittest.TestCase):
             self.assertEqual(state, 'UNKNOWN')
             read_ui.assert_called_once()
             capture.assert_called_once()
-            private_ocr.assert_any_call(image_path, timeout=3)
+            self.assertGreater(private_ocr.call_count, 0)
+            self.assertTrue(any(call.args[0] == image_path for call in private_ocr.call_args_list))
             tap.assert_not_called()
 
             diagnostic_path = base / '00-app-ui-diagnostic.json'
@@ -953,10 +955,22 @@ class CheckinIdentityTests(unittest.TestCase):
         self.assertIn('STATE_OTHER_OVERLAY_UNKNOWN_ERROR_OTHER_OP_OTHER_TIMEOUT_999', unsafe)
         self.assertIn('_LOOPS_9999_EXC_9999_NAV_000_TAB_REASON_NOT_ATTEMPTED_CHECKIN_TAP_0', unsafe)
 
+        recovered = checkin.app_ui_public_diagnostic_code(
+            last_state='UNKNOWN', overlay_state='CLEAR', last_error_class='TimeoutError',
+            last_operation='MY_TAB_NAV', timeout=90, loop_count=9, exception_count=1,
+            navigation_tapped={'startup_route': False, 'guest_login': False, 'my_tab': False},
+            my_tab_navigation_reason='AX_READ_ERROR_OCR_NONE',
+        )
+        self.assertTrue(recovered.endswith('_TAB_REASON_AX_READ_ERROR_OCR_NONE_CHECKIN_TAP_0'))
+
     def test_home_webview_uses_only_unique_ocr_my_tab_fingerprint(self):
         unknown = ET.fromstring('<hierarchy><node class="android.webkit.WebView"/></hierarchy>')
         account = account_page(checkin.EXPECTED_USER)
         image_path = Path(_EVIDENCE_TMP.name) / 'private-home.png'
+        image = bytearray(24)
+        image[:8] = b'\x89PNG\r\n\x1a\n'
+        image[16:24] = struct.pack('>II', 720, 1280)
+        image_path.write_bytes(image)
         box = (626, 1137, 674, 1176)
         with patch.object(probe, 'read_ui', side_effect=[unknown, account]), \
              patch.object(checkin, 'capture_private_screenshot', return_value=image_path), \
@@ -969,11 +983,31 @@ class CheckinIdentityTests(unittest.TestCase):
         adb.assert_called_once_with('shell', 'input', 'tap', '650', '1156')
         self.assertEqual(checkin.APP_UI_MY_TAB_NAV_REASON, 'OCR_TAPPED')
 
+    def test_scaled_portrait_home_webview_maps_unique_ocr_tap_to_actual_screen(self):
+        unknown = ET.fromstring('<hierarchy><node class="android.webkit.WebView"/></hierarchy>')
+        image_path = Path(_EVIDENCE_TMP.name) / 'private-home-1080x1920.png'
+        image = bytearray(24)
+        image[:8] = b'\x89PNG\r\n\x1a\n'
+        image[16:24] = struct.pack('>II', 1080, 1920)
+        image_path.write_bytes(image)
+        reference_box = (626, 1137, 674, 1176)
+        with patch.object(checkin, 'private_ocr_lines', return_value=[(checkin.MY_TAB_SHA256, reference_box)]) as ocr, \
+             patch.object(probe, 'adb') as adb:
+            self.assertTrue(checkin.tap_my_tab_from_verified_ui(unknown, image_path=image_path))
+
+        ocr.assert_called_once_with(image_path, timeout=5.0, normalize_to_reference=True)
+        adb.assert_called_once_with('shell', 'input', 'tap', '975', '1735')
+        self.assertEqual(checkin.APP_UI_MY_TAB_NAV_REASON, 'OCR_TAPPED')
+
     def test_invalid_accessibility_bounds_fall_back_to_unique_ocr_region(self):
         misleading = ET.fromstring(
             '<hierarchy>' + xml_node('tab', '我的', 'bounds="[10,10][50,30]"') + '</hierarchy>'
         )
         image_path = Path(_EVIDENCE_TMP.name) / 'private-home.png'
+        image = bytearray(24)
+        image[:8] = b'\x89PNG\r\n\x1a\n'
+        image[16:24] = struct.pack('>II', 720, 1280)
+        image_path.write_bytes(image)
         box = (626, 1137, 674, 1176)
         with patch.object(checkin, 'capture_private_screenshot', return_value=image_path), \
              patch.object(checkin, 'private_ocr_lines', return_value=[(checkin.MY_TAB_SHA256, box)]), \
@@ -999,11 +1033,14 @@ class CheckinIdentityTests(unittest.TestCase):
     def test_ui_dump_timeout_uses_unique_ocr_navigation_once(self):
         account = account_page(checkin.EXPECTED_USER)
         image_path = Path(_EVIDENCE_TMP.name) / 'private-home.png'
-        image_path.write_bytes(b'private offline OCR fixture')
+        image = bytearray(24)
+        image[:8] = b'\x89PNG\r\n\x1a\n'
+        image[16:24] = struct.pack('>II', 720, 1280)
+        image_path.write_bytes(image)
         box = (626, 1137, 674, 1176)
         with patch.object(probe, 'read_ui', side_effect=[TimeoutError('read_ui'), TimeoutError('read_ui'), account]), \
              patch.object(checkin, 'capture_private_screenshot', return_value=image_path) as capture, \
-             patch.object(checkin, 'private_ocr_lines', side_effect=lambda _p, psm='11', region=None, timeout=10:
+             patch.object(checkin, 'private_ocr_lines', side_effect=lambda _p, psm='11', region=None, timeout=10, normalize_to_reference=False:
                           [(checkin.MY_TAB_SHA256, box)] if psm == '11' else []) as ocr, \
              patch.object(probe, 'adb') as adb, patch.object(checkin.time, 'sleep'):
             ui, state = checkin.wait_for_account_ui(timeout=30)
@@ -1014,6 +1051,79 @@ class CheckinIdentityTests(unittest.TestCase):
         self.assertGreater(ocr.call_count, 0)
         self.assertEqual(sum(call.kwargs.get('region') == checkin.LOGIN_SUBMIT_REGION for call in ocr.call_args_list), 2)
         adb.assert_called_once_with('shell', 'input', 'tap', '650', '1156')
+
+    def test_ui_read_exception_records_ax_read_error_ocr_reason_without_tapping(self):
+        image_path = Path(_EVIDENCE_TMP.name) / 'private-home-read-error.png'
+        clock = [0.0]
+
+        def monotonic():
+            return clock[0]
+
+        def sleep(seconds):
+            clock[0] += seconds
+
+        def empty_ocr(*_args, **_kwargs):
+            checkin.PRIVATE_OCR_LAST_STATUS = 'EMPTY'
+            return []
+
+        with patch.object(probe, 'read_ui', side_effect=TimeoutError('read_ui')), \
+             patch.object(checkin, 'capture_private_screenshot', return_value=image_path), \
+             patch.object(checkin, 'inspect_ad_popup', return_value='CLEAR'), \
+             patch.object(checkin, 'select_startup_route_from_screenshot', return_value=False), \
+             patch.object(checkin, 'login_form_ocr_controls', return_value=False), \
+             patch.object(checkin, 'tap_guest_login_and_capture', return_value=False), \
+             patch.object(checkin, 'private_ocr_lines', side_effect=empty_ocr), \
+             patch.object(checkin.time, 'monotonic', side_effect=monotonic), \
+             patch.object(checkin.time, 'sleep', side_effect=sleep), \
+             patch.object(probe, 'adb') as adb:
+            ui, state = checkin.wait_for_account_ui(timeout=1)
+
+        self.assertIsNone(ui)
+        self.assertEqual(state, 'UNKNOWN')
+        self.assertEqual(checkin.APP_UI_MY_TAB_NAV_REASON, 'AX_READ_ERROR_OCR_NONE')
+        self.assertIn('_TAB_REASON_AX_READ_ERROR_OCR_NONE_CHECKIN_TAP_0', checkin.APP_UI_PUBLIC_DIAGNOSTIC)
+        adb.assert_not_called()
+
+    def test_non_ui_read_exception_is_not_mislabeled_as_ax_read_error(self):
+        image_path = Path(_EVIDENCE_TMP.name) / 'private-home-overlay-error.png'
+        clock = [0.0]
+        overlay_calls = [0]
+
+        def monotonic():
+            return clock[0]
+
+        def sleep(seconds):
+            clock[0] += seconds
+
+        def inspect_overlay(*_args, **_kwargs):
+            overlay_calls[0] += 1
+            if overlay_calls[0] == 1:
+                raise RuntimeError('overlay inspection')
+            return 'CLEAR'
+
+        def empty_ocr(*_args, **_kwargs):
+            checkin.PRIVATE_OCR_LAST_STATUS = 'EMPTY'
+            return []
+
+        unknown = ET.fromstring('<hierarchy><node class="android.webkit.WebView"/></hierarchy>')
+        with patch.object(probe, 'read_ui', return_value=unknown), \
+             patch.object(checkin, 'classify_account_ui', return_value='UNKNOWN'), \
+             patch.object(checkin, 'capture_private_screenshot', return_value=image_path), \
+             patch.object(checkin, 'inspect_ad_popup', side_effect=inspect_overlay), \
+             patch.object(checkin, 'select_startup_route_from_screenshot', return_value=False), \
+             patch.object(checkin, 'login_form_ocr_controls', return_value=False), \
+             patch.object(checkin, 'tap_guest_login_and_capture', return_value=False), \
+             patch.object(checkin, 'private_ocr_lines', side_effect=empty_ocr), \
+             patch.object(checkin.time, 'monotonic', side_effect=monotonic), \
+             patch.object(checkin.time, 'sleep', side_effect=sleep), \
+             patch.object(probe, 'adb') as adb:
+            ui, state = checkin.wait_for_account_ui(timeout=1)
+
+        self.assertIsNone(ui)
+        self.assertEqual(state, 'UNKNOWN')
+        self.assertEqual(checkin.APP_UI_MY_TAB_NAV_REASON, 'OCR_NONE')
+        self.assertIn('_TAB_REASON_OCR_NONE_CHECKIN_TAP_0', checkin.APP_UI_PUBLIC_DIAGNOSTIC)
+        adb.assert_not_called()
 
     def test_guest_login_requires_unique_guest_and_personal_tab_fingerprints(self):
         image_path = Path(_EVIDENCE_TMP.name) / 'private-guest.png'
@@ -1043,8 +1153,11 @@ class CheckinIdentityTests(unittest.TestCase):
         guest = (checkin.GUEST_ACCOUNT_LABEL_SHA256, (239, 292, 375, 343))
         captured = []
 
+        image = bytearray(24)
+        image[:8] = b'\x89PNG\r\n\x1a\n'
+        image[16:24] = struct.pack('>II', 720, 1280)
         for path in (home_path, guest_path, after_login_path):
-            path.write_bytes(b'private offline OCR fixture')
+            path.write_bytes(image)
 
         def capture(label, **kwargs):
             captured.append(label)
@@ -1056,7 +1169,7 @@ class CheckinIdentityTests(unittest.TestCase):
                 return after_login_path
             return None
 
-        def ocr_for_screen(path, psm='11', region=None, timeout=10):
+        def ocr_for_screen(path, psm='11', region=None, timeout=10, normalize_to_reference=False):
             if path == home_path:
                 return [my_tab] if psm == '11' else []
             if path == guest_path:
@@ -1090,10 +1203,13 @@ class CheckinIdentityTests(unittest.TestCase):
         post_login_path = Path(_EVIDENCE_TMP.name) / 'private-login.png'
         my_box = (626, 1137, 674, 1176)
         guest_box = (239, 292, 375, 343)
+        image = bytearray(24)
+        image[:8] = b'\x89PNG\r\n\x1a\n'
+        image[16:24] = struct.pack('>II', 720, 1280)
         for path in (home_path, guest_path, post_login_path):
-            path.write_bytes(b'private offline OCR fixture')
+            path.write_bytes(image)
 
-        def ocr_for_screen(_path, psm='11', region=None, timeout=10):
+        def ocr_for_screen(_path, psm='11', region=None, timeout=10, normalize_to_reference=False):
             if _path == home_path:
                 return [(checkin.MY_TAB_SHA256, my_box)] if psm == '11' else []
             if _path == guest_path:
@@ -1299,6 +1415,40 @@ class CheckinIdentityTests(unittest.TestCase):
         self.assertEqual(args.args[0], ['tesseract', 'stdin', 'stdout', '-l', 'chi_sim+eng', '--psm', '7', 'tsv'])
         self.assertEqual(args.kwargs['input'], b'cropped-png')
         self.assertEqual(args.kwargs['timeout'], 10)
+
+    def test_private_ocr_normalizes_scaled_portrait_tab_roi_to_reference_coordinates(self):
+        image_path = Path(_EVIDENCE_TMP.name) / 'synthetic-1080x1920.png'
+        image = bytearray(24)
+        image[:8] = b'\x89PNG\r\n\x1a\n'
+        image[16:24] = struct.pack('>II', 1080, 1920)
+        image_path.write_bytes(image)
+        cropped = SimpleNamespace(save=lambda buffer, format: buffer.write(b'cropped-png'))
+
+        class FakeScreen:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def crop(self, requested_region):
+                self.requested_region = requested_region
+                return cropped
+
+        screen = FakeScreen()
+        fake_pil = ModuleType('PIL')
+        fake_pil.Image = SimpleNamespace(open=lambda source: screen)
+        columns = 'level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext'
+        output = (columns + '\n5\t1\t1\t1\t1\t1\t30\t20\t70\t40\t99\t我的\n').encode()
+        with patch.dict(sys.modules, {'PIL': fake_pil}), \
+             patch.object(checkin.subprocess, 'run', return_value=SimpleNamespace(stdout=output)):
+            lines = checkin.private_ocr_lines(
+                image_path, psm='7', region=checkin.MY_TAB_REGION, normalize_to_reference=True
+            )
+
+        self.assertEqual(screen.requested_region, (900, 1650, 1065, 1785))
+        self.assertEqual(lines, [(checkin.MY_TAB_SHA256, (620, 1113, 667, 1140))])
+        self.assertEqual(checkin.PRIVATE_OCR_LAST_STATUS, 'LINES')
 
     def test_login_form_crop_fallback_rejects_missing_or_duplicate_button(self):
         image_path = Path(_EVIDENCE_TMP.name) / 'synthetic-login-crop.png'

@@ -86,6 +86,7 @@ APP_UI_PUBLIC_MY_TAB_NAV_REASONS = frozenset((
     'NOT_ATTEMPTED', 'AX_DUPLICATE', 'AX_TAP_ERROR', 'AX_TAPPED', 'OCR_ERROR',
     'OCR_NONE', 'OCR_MULTI', 'OCR_TAP_ERROR', 'OCR_TAPPED',
     'AX_NONE_OCR_ERROR', 'AX_NONE_OCR_NONE', 'AX_NONE_OCR_MULTI',
+    'AX_READ_ERROR_OCR_ERROR', 'AX_READ_ERROR_OCR_NONE', 'AX_READ_ERROR_OCR_MULTI',
     'AX_BOUNDS_OCR_ERROR', 'AX_BOUNDS_OCR_NONE', 'AX_BOUNDS_OCR_MULTI',
     'AX_REGION_OCR_ERROR', 'AX_REGION_OCR_NONE', 'AX_REGION_OCR_MULTI',
 ))
@@ -137,6 +138,7 @@ SUMMARY_RESULT_CODES = frozenset((
 ))
 APP_UI_PUBLIC_DIAGNOSTIC = 'UNAVAILABLE'
 APP_UI_MY_TAB_NAV_REASON = 'NOT_ATTEMPTED'
+PRIVATE_OCR_LAST_STATUS = 'NOT_RUN'
 
 
 def identity_summary_code(state):
@@ -178,6 +180,7 @@ def write_step_summary():
         r'_TIMEOUT_[0-9]{1,3}_LOOPS_[0-9]{1,4}_EXC_[0-9]{1,4}_NAV_[01]{3}'
         r'_TAB_REASON_(?:NOT_ATTEMPTED|AX_DUPLICATE|AX_TAP_ERROR|AX_TAPPED|OCR_ERROR|OCR_NONE|'
         r'OCR_MULTI|OCR_TAP_ERROR|OCR_TAPPED|AX_NONE_OCR_ERROR|AX_NONE_OCR_NONE|AX_NONE_OCR_MULTI|'
+        r'AX_READ_ERROR_OCR_ERROR|AX_READ_ERROR_OCR_NONE|AX_READ_ERROR_OCR_MULTI|'
         r'AX_BOUNDS_OCR_ERROR|AX_BOUNDS_OCR_NONE|AX_BOUNDS_OCR_MULTI|AX_REGION_OCR_ERROR|'
         r'AX_REGION_OCR_NONE|AX_REGION_OCR_MULTI)_CHECKIN_TAP_0'
     )
@@ -671,23 +674,46 @@ def tap_my_tab_from_verified_ui(ui, image_path=None, timeout=10):
 
 def tap_my_tab_from_screenshot(image_path, timeout=10, accessibility_result=None):
     global APP_UI_MY_TAB_NAV_REASON
-    prefixes = {'AX_NONE', 'AX_BOUNDS', 'AX_REGION'}
+    prefixes = {'AX_NONE', 'AX_READ_ERROR', 'AX_BOUNDS', 'AX_REGION'}
     accessibility_result = accessibility_result if accessibility_result in prefixes else None
     APP_UI_MY_TAB_NAV_REASON = (
         accessibility_result + '_OCR_ERROR' if accessibility_result else 'OCR_ERROR'
     )
     matches = lines_in_region(
-        private_ocr_lines(image_path, timeout=max(0.1, timeout)), MY_TAB_SHA256, MY_TAB_REGION
+        private_ocr_lines(
+            image_path, timeout=max(0.1, timeout), normalize_to_reference=True
+        ),
+        MY_TAB_SHA256, MY_TAB_REGION,
     )
     if len(matches) != 1:
-        suffix = 'OCR_NONE' if not matches else 'OCR_MULTI'
+        ocr_failed = PRIVATE_OCR_LAST_STATUS in (
+            'MISSING_IMAGE', 'INVALID_IMAGE', 'UNSUPPORTED_SIZE', 'INVALID_REGION',
+            'OCR_TIMEOUT', 'OCR_ERROR',
+        )
+        suffix = 'OCR_ERROR' if ocr_failed else ('OCR_NONE' if not matches else 'OCR_MULTI')
         APP_UI_MY_TAB_NAV_REASON = (
             accessibility_result + '_' + suffix if accessibility_result else suffix
         )
         return False
     left, top, right, bottom = matches[0]
+    dimensions = png_dimensions(image_path)
+    if dimensions is None:
+        APP_UI_MY_TAB_NAV_REASON = (
+            accessibility_result + '_OCR_ERROR' if accessibility_result else 'OCR_ERROR'
+        )
+        return False
+    screen_width, screen_height = dimensions
+    scale_x = screen_width / SERVER_PICKER_SCREEN_SIZE[0]
+    scale_y = screen_height / SERVER_PICKER_SCREEN_SIZE[1]
+    tap_x = int(round(((left + right) / 2) * scale_x))
+    tap_y = int(round(((top + bottom) / 2) * scale_y))
+    if not (0 <= tap_x < screen_width and 0 <= tap_y < screen_height):
+        APP_UI_MY_TAB_NAV_REASON = (
+            accessibility_result + '_OCR_ERROR' if accessibility_result else 'OCR_ERROR'
+        )
+        return False
     APP_UI_MY_TAB_NAV_REASON = 'OCR_TAP_ERROR'
-    p.adb('shell', 'input', 'tap', str((left + right) // 2), str((top + bottom) // 2))
+    p.adb('shell', 'input', 'tap', str(tap_x), str(tap_y))
     print('APP_UI_MY_TAB_NAVIGATION=OCR_CLICKED', flush=True)
     APP_UI_MY_TAB_NAV_REASON = 'OCR_TAPPED'
     return True
@@ -824,6 +850,7 @@ def wait_for_account_ui(timeout=APP_UI_READY_TIMEOUT, post_login=False):
         except Exception as exc:
             exception_count += 1
             last_error_class = type(exc).__name__
+            failed_operation = last_operation
             try:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -875,7 +902,10 @@ def wait_for_account_ui(timeout=APP_UI_READY_TIMEOUT, post_login=False):
                     if remaining <= 0:
                         break
                     last_operation = 'MY_TAB_NAV'
-                    my_navigation_tapped = tap_my_tab_from_screenshot(image_path, timeout=remaining)
+                    my_navigation_tapped = tap_my_tab_from_screenshot(
+                        image_path, timeout=remaining,
+                        accessibility_result='AX_READ_ERROR' if failed_operation == 'UI_READ' else None,
+                    )
                     if my_navigation_tapped:
                         remaining = deadline - time.monotonic()
                         if remaining <= 0:
@@ -963,35 +993,76 @@ def capture_private_screenshot(label, timeout=8):
     return image_path
 
 
-def private_ocr_lines(image_path, psm='11', region=None, timeout=10):
-    """Return in-memory OCR line hashes and boxes; never print page text."""
+def png_dimensions(image_path):
     if not image_path or not Path(image_path).is_file():
+        return None
+    try:
+        image = Path(image_path).read_bytes()
+        if not image.startswith(b'\x89PNG\r\n\x1a\n') or len(image) < 24:
+            return None
+        width, height = struct.unpack('>II', image[16:24])
+        return (width, height) if width > 0 and height > 0 else None
+    except (OSError, struct.error):
+        return None
+
+
+def private_ocr_lines(image_path, psm='11', region=None, timeout=10,
+                      normalize_to_reference=False):
+    """Return in-memory OCR line hashes and boxes; never print page text."""
+    global PRIVATE_OCR_LAST_STATUS
+    PRIVATE_OCR_LAST_STATUS = 'OCR_ERROR'
+    if not image_path or not Path(image_path).is_file():
+        PRIVATE_OCR_LAST_STATUS = 'MISSING_IMAGE'
         return []
     if (region is None and psm not in ('6', '11')) or (region is not None and psm != '7'):
+        PRIVATE_OCR_LAST_STATUS = 'INVALID_REGION'
         return []
     try:
         image = Path(image_path).read_bytes()
         if not image.startswith(b'\x89PNG\r\n\x1a\n') or len(image) < 24:
+            PRIVATE_OCR_LAST_STATUS = 'INVALID_IMAGE'
             return []
-        if struct.unpack('>II', image[16:24]) != SERVER_PICKER_SCREEN_SIZE:
+        screen_width, screen_height = struct.unpack('>II', image[16:24])
+        reference_width, reference_height = SERVER_PICKER_SCREEN_SIZE
+        if normalize_to_reference:
+            aspect = screen_width / screen_height if screen_height else 0
+            if (not 360 <= screen_width <= 4320 or not 640 <= screen_height <= 7680
+                    or screen_width >= screen_height or not 0.35 <= aspect <= 0.8):
+                PRIVATE_OCR_LAST_STATUS = 'UNSUPPORTED_SIZE'
+                return []
+            scale_x = screen_width / reference_width
+            scale_y = screen_height / reference_height
+        elif (screen_width, screen_height) != SERVER_PICKER_SCREEN_SIZE:
+            PRIVATE_OCR_LAST_STATUS = 'UNSUPPORTED_SIZE'
             return []
+        else:
+            scale_x = scale_y = 1.0
         import io
         x_offset = y_offset = 0
         ocr_input = None
         source = str(image_path)
         if region is not None:
             left, top, right, bottom = region
-            screen_width, screen_height = SERVER_PICKER_SCREEN_SIZE
-            if not (0 <= left < right <= screen_width and 0 <= top < bottom <= screen_height):
+            if not (0 <= left < right <= reference_width and
+                    0 <= top < bottom <= reference_height):
+                PRIVATE_OCR_LAST_STATUS = 'INVALID_REGION'
+                return []
+            actual_region = (
+                int(round(left * scale_x)), int(round(top * scale_y)),
+                int(round(right * scale_x)), int(round(bottom * scale_y)),
+            )
+            if not (0 <= actual_region[0] < actual_region[2] <= screen_width and
+                    0 <= actual_region[1] < actual_region[3] <= screen_height):
+                PRIVATE_OCR_LAST_STATUS = 'INVALID_REGION'
                 return []
             from PIL import Image
             with Image.open(io.BytesIO(image)) as screen:
-                cropped = screen.crop(region)
+                cropped = screen.crop(actual_region)
                 buffer = io.BytesIO()
                 cropped.save(buffer, format='PNG')
                 ocr_input = buffer.getvalue()
             source = 'stdin'
-            x_offset, y_offset = left, top
+            x_offset, y_offset = actual_region[0], actual_region[1]
         result = subprocess.run(
             ['tesseract', source, 'stdout', '-l', 'chi_sim+eng', '--psm', psm, 'tsv'],
             input=ocr_input,
@@ -1000,6 +1071,9 @@ def private_ocr_lines(image_path, psm='11', region=None, timeout=10):
             timeout=max(0.1, timeout),
             check=False,
         )
+        if getattr(result, 'returncode', 0) != 0:
+            PRIVATE_OCR_LAST_STATUS = 'OCR_ERROR'
+            return []
         groups = {}
         rows = csv.DictReader(io.StringIO(result.stdout.decode('utf-8', errors='ignore')), delimiter='\t')
         for row in rows:
@@ -1022,10 +1096,20 @@ def private_ocr_lines(image_path, psm='11', region=None, timeout=10):
             top = min(item[2] for item in items)
             right = max(item[3] for item in items)
             bottom = max(item[4] for item in items)
-            lines.append((digest, (left + x_offset, top + y_offset,
-                                   right + x_offset, bottom + y_offset)))
+            lines.append((digest, (
+                int(round((left + x_offset) / scale_x)),
+                int(round((top + y_offset) / scale_y)),
+                int(round((right + x_offset) / scale_x)),
+                int(round((bottom + y_offset) / scale_y)),
+            )))
+        PRIVATE_OCR_LAST_STATUS = 'LINES' if lines else 'EMPTY'
         return lines
-    except (ImportError, OSError, subprocess.SubprocessError, struct.error, csv.Error):
+    except subprocess.TimeoutExpired:
+        PRIVATE_OCR_LAST_STATUS = 'OCR_TIMEOUT'
+        return []
+    except (ImportError, OSError, subprocess.SubprocessError, struct.error, csv.Error,
+            ZeroDivisionError, ValueError):
+        PRIVATE_OCR_LAST_STATUS = 'OCR_ERROR'
         return []
 
 
@@ -1126,7 +1210,9 @@ def write_app_ui_diagnostic(image_path, root, last_state, overlay_state, last_er
     else:
         error_class = None
     try:
-        ocr_lines = private_ocr_lines(image_path, timeout=3) if image_path else []
+        ocr_lines = private_ocr_lines(
+            image_path, timeout=3, normalize_to_reference=True
+        ) if image_path else []
     except Exception:
         ocr_lines = []
     found_digests = {digest for digest, _ in ocr_lines}
